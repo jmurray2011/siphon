@@ -1332,6 +1332,51 @@ streams:
         assert_eq!(policy.backoff(3, 0.5), Duration::from_secs(2));
     }
 
+    /// A minimal config whose one source uses the given `auth` block.
+    fn with_auth(auth: &str) -> String {
+        format!(
+            "version: 1\nstore:\n  type: sqlite\n  path: ./x.db\nsources:\n  api:\n\
+             \x20   base_url: https://api.example.com\n    auth:\n{auth}\n\
+             streams:\n  - name: items\n    source: api\n    freshness: 15m\n    request:\n\
+             \x20     path: /items\n    pagination:\n      strategy: none\n    records:\n\
+             \x20     path: $.items\n      primary_key: $.id\n"
+        )
+    }
+
+    #[test]
+    fn client_credentials_name_a_token_url_and_two_secrets() {
+        let config = Config::parse(&with_auth(
+            "      type: oauth2_client_credentials\n      token_url: https://login.example.com/oauth/token\n\
+             \x20     client_id: ${APP_ID}\n      client_secret: ${APP_SECRET}",
+        ))
+        .expect("config is valid");
+        let source = config.sources.get("api").expect("source exists");
+        match &source.auth {
+            Auth::OAuth2ClientCredentials { token_url, .. } => {
+                assert_eq!(token_url.as_str(), "https://login.example.com/oauth/token");
+            }
+            other => panic!("got {other:?}"),
+        }
+        assert_eq!(source.auth.secrets().len(), 2);
+    }
+
+    #[test]
+    fn a_token_url_must_be_https_unless_it_is_loopback() {
+        // The client secret goes to the token URL in the request body.
+        let err = Config::parse(&with_auth(
+            "      type: oauth2_client_credentials\n      token_url: http://login.example.com/token\n\
+             \x20     client_id: ${APP_ID}\n      client_secret: ${APP_SECRET}",
+        ))
+        .expect_err("plain http to a remote host is refused");
+        assert!(matches!(err, ConfigError::TokenUrl { .. }), "got {err:?}");
+
+        Config::parse(&with_auth(
+            "      type: oauth2_client_credentials\n      token_url: http://127.0.0.1:8080/token\n\
+             \x20     client_id: ${APP_ID}\n      client_secret: ${APP_SECRET}",
+        ))
+        .expect("loopback is allowed, for tests and local proxies");
+    }
+
     #[test]
     fn missing_file_reports_the_path() {
         let err = Config::load("/nonexistent/siphon.yaml").unwrap_err();

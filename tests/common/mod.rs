@@ -21,12 +21,16 @@ use tokio::net::{TcpListener, TcpStream};
 /// One request the server received.
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// The method, as sent.
+    pub method: String,
     /// The request target, path only.
     pub path: String,
     /// Query parameters, decoded.
     pub query: BTreeMap<String, String>,
     /// Request headers, lowercased names.
     pub headers: BTreeMap<String, String>,
+    /// The body, read to its `Content-Length`.
+    pub body: String,
 }
 
 impl Request {
@@ -180,7 +184,21 @@ async fn read_head(socket: &mut TcpStream) -> Option<String> {
             return None;
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8(buffer[..end].to_vec()).ok()?;
+            let length: usize = head
+                .split("\r\n")
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            while buffer.len() < end + 4 + length {
+                let read = socket.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
             return String::from_utf8(buffer).ok();
         }
         if buffer.len() > 64 * 1024 {
@@ -192,6 +210,7 @@ async fn read_head(socket: &mut TcpStream) -> Option<String> {
 fn parse(head: &str) -> Option<Request> {
     let mut lines = head.split("\r\n");
     let request_line = lines.next()?;
+    let method = request_line.split_whitespace().next()?.to_owned();
     let target = request_line.split_whitespace().nth(1)?;
 
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
@@ -205,15 +224,19 @@ fn parse(head: &str) -> Option<Request> {
         .collect();
 
     let headers = lines
+        .by_ref()
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
+    let body = head.split_once("\r\n\r\n").map_or("", |(_, body)| body);
 
     Some(Request {
+        method,
         path: path.to_owned(),
         query,
         headers,
+        body: body.to_owned(),
     })
 }
 
