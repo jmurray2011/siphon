@@ -974,6 +974,30 @@ streams:
     }
 
     #[test]
+    fn a_next_url_without_a_host_resolves_against_the_base_url() {
+        // Salesforce hands back `nextRecordsUrl` as a path. It names the same
+        // origin the request went to, so it is followed there.
+        let (client, stream) = client_and_stream();
+        let page = PageRequest {
+            params: Vec::new(),
+            absolute_url: Some("/services/data/v62.0/query/01gXX-2000".to_owned()),
+        };
+        let url = client.url_for(&stream, &page, None).expect("url builds");
+        assert_eq!(url.origin(), client.source().base_url.origin());
+        assert_eq!(url.path(), "/services/data/v62.0/query/01gXX-2000");
+
+        // A scheme-relative URL names a host, and is still checked against it.
+        let page = PageRequest {
+            params: Vec::new(),
+            absolute_url: Some("//elsewhere.example.net/v2/items".to_owned()),
+        };
+        let err = client
+            .url_for(&stream, &page, None)
+            .expect_err("cross-origin URL must be refused");
+        assert!(matches!(err, HttpError::ForeignOrigin { .. }));
+    }
+
+    #[test]
     fn a_missing_credential_fails_before_any_request() {
         let text = CONFIG.replace("value: secret-value", "value: ${SIPHON_TEST_UNSET_KEY}");
         let config = Config::parse(&text).expect("config is valid");
