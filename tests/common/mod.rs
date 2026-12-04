@@ -10,6 +10,8 @@
 // clippy.toml does not reach helpers that sit outside a `#[test]` function.
 // Panicking on a broken fixture is the correct behaviour here.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
+// Each test crate compiles its own copy and uses part of it.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

@@ -155,6 +155,17 @@ pub enum RawAuth {
         #[serde(default)]
         location: ApiKeyLocation,
     },
+    /// OAuth 2.0 client credentials: a token from `token_url`, sent as a
+    /// bearer token.
+    #[serde(rename = "oauth2_client_credentials")]
+    OAuth2ClientCredentials {
+        /// Where the token is requested.
+        token_url: String,
+        /// The client id.
+        client_id: SecretRef,
+        /// The client secret.
+        client_secret: SecretRef,
+    },
 }
 
 /// Where an API key is carried.

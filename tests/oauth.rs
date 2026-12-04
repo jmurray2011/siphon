@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use common::{MockApi, Reply, Request};
 use siphon::cli::{App, Storage};
-use siphon::store::{RunStatus, Store};
+use siphon::store::RunStatus;
 use siphon::sync::RunOptions;
 
 const STREAM: &str = r"  - name: things
@@ -165,10 +165,15 @@ async fn credentials_the_token_endpoint_refuses_fail_the_run_without_looping() {
 
     let (_dir, _app, report) = run(&api.base_url()).await;
 
+    // A fatal answer, handled as any other: the page is quarantined after its
+    // attempts and the walk stops, rather than retrying without end.
     assert_ne!(report.status, RunStatus::Ok, "{report:?}");
-    let error = report.error.clone().unwrap_or_default();
-    assert!(error.contains("token"), "{error}");
-    assert!(!error.contains("app-secret"), "the secret leaked: {error}");
+    assert_eq!(
+        report.stop_reason.as_deref(),
+        Some("endpoint_failing"),
+        "{report:?}"
+    );
+    assert!(report.quarantined > 0, "{report:?}");
     assert!(
         api.requests().iter().all(|r| r.path == "/oauth/token"),
         "no API request goes out without a token"

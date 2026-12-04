@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::budget::{self, HeaderSource, LimitHeaders};
 use crate::config::raw::ApiKeyLocation;
-use crate::config::secret::SecretError;
+use crate::config::secret::{Secret, SecretError};
 use crate::config::{Auth, Source, Stream};
 use crate::pagination::PageRequest;
 use crate::store::Validator;
@@ -123,6 +123,109 @@ pub struct SourceClient {
     source: Arc<Source>,
     client: reqwest::Client,
     query_auth: Vec<(String, String)>,
+    oauth: Option<ClientCredentials>,
+}
+
+/// OAuth 2.0 client credentials, resolved, and the token they last bought.
+#[derive(Debug)]
+struct ClientCredentials {
+    token_url: Url,
+    client_id: Secret,
+    client_secret: Secret,
+    token: tokio::sync::Mutex<Option<Secret>>,
+}
+
+impl ClientCredentials {
+    /// The current token, requested when there is none. A failure comes back as
+    /// the [`Response`] the caller returns in place of the API's.
+    async fn token(&self, client: &reqwest::Client, renew: bool) -> Result<Secret, Response> {
+        let mut held = self.token.lock().await;
+        if renew {
+            *held = None;
+        }
+        if let Some(token) = held.as_ref() {
+            return Ok(token.clone());
+        }
+        let token = self.request(client).await?;
+        *held = Some(token.clone());
+        Ok(token)
+    }
+
+    async fn request(&self, client: &reqwest::Client) -> Result<Secret, Response> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", self.client_id.expose())
+            .append_pair("client_secret", self.client_secret.expose())
+            .finish();
+        let sent = client
+            .post(self.token_url.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::ACCEPT, "application/json")
+            .body(body)
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                let mut failed = transport_failure(&error);
+                failed.detail = Some(format!("token request failed: {error}"));
+                return Err(failed);
+            }
+        };
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let body: Option<Value> = serde_json::from_str(&text).ok();
+        if status.is_success() {
+            if let Some(token) = body
+                .as_ref()
+                .and_then(|b| b.get("access_token"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                return Ok(Secret::new(token.to_owned()));
+            }
+            return Err(token_failure(
+                ResponseClass::Fatal,
+                status,
+                "token response has no access_token".to_owned(),
+            ));
+        }
+        // The OAuth error code (invalid_client and the like) says what is
+        // wrong without echoing anything that was sent.
+        let code = body
+            .as_ref()
+            .and_then(|b| b.get("error"))
+            .and_then(Value::as_str)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let class = if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            ResponseClass::Retryable
+        } else {
+            ResponseClass::Fatal
+        };
+        Err(token_failure(
+            class,
+            status,
+            format!("token endpoint returned {status}{code}"),
+        ))
+    }
+}
+
+fn token_failure(class: ResponseClass, status: StatusCode, detail: String) -> Response {
+    Response {
+        class,
+        status: Some(status.as_u16()),
+        body: None,
+        // The token endpoint's body is not kept: it may hold the token.
+        body_excerpt: String::new(),
+        link_header: None,
+        validator: Validator::default(),
+        limits: LimitHeaders::default(),
+        detail: Some(detail),
+    }
 }
 
 impl SourceClient {
@@ -144,6 +247,7 @@ impl SourceClient {
         }
 
         let mut query_auth = Vec::new();
+        let mut oauth = None;
         match &source.auth {
             Auth::None => {}
             Auth::Bearer(token) => {
@@ -203,6 +307,24 @@ impl SourceClient {
                     }
                 }
             }
+            Auth::OAuth2ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+            } => {
+                let resolve = |secret: &crate::config::secret::SecretRef| {
+                    secret.resolve().map_err(|e| HttpError::Secret {
+                        source_name: source.name.clone(),
+                        source: e,
+                    })
+                };
+                oauth = Some(ClientCredentials {
+                    token_url: token_url.clone(),
+                    client_id: resolve(client_id)?,
+                    client_secret: resolve(client_secret)?,
+                    token: tokio::sync::Mutex::new(None),
+                });
+            }
         }
 
         let client = reqwest::Client::builder()
@@ -219,6 +341,7 @@ impl SourceClient {
             source,
             client,
             query_auth,
+            oauth,
         })
     }
 
@@ -352,7 +475,49 @@ impl SourceClient {
         validator: Option<&Validator>,
         now: crate::clock::Timestamp,
     ) -> Result<Response, HttpError> {
+        let Some(oauth) = &self.oauth else {
+            return self.send(url, stream_headers, validator, now, None).await;
+        };
+        let token = match oauth.token(&self.client, false).await {
+            Ok(token) => token,
+            Err(failed) => return Ok(failed),
+        };
+        let response = self
+            .send(url, stream_headers, validator, now, Some(&token))
+            .await?;
+        if response.status != Some(StatusCode::UNAUTHORIZED.as_u16()) {
+            return Ok(response);
+        }
+        // An expired or revoked token. One new token and one more try: a
+        // second 401 means the credentials themselves are not accepted.
+        let token = match oauth.token(&self.client, true).await {
+            Ok(token) => token,
+            Err(failed) => return Ok(failed),
+        };
+        self.send(url, stream_headers, validator, now, Some(&token))
+            .await
+    }
+
+    async fn send(
+        &self,
+        url: &Url,
+        stream_headers: &BTreeMap<String, String>,
+        validator: Option<&Validator>,
+        now: crate::clock::Timestamp,
+        token: Option<&Secret>,
+    ) -> Result<Response, HttpError> {
         let mut request = self.client.get(url.clone());
+        if let Some(token) = token {
+            let mut value =
+                HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| {
+                    HttpError::Header {
+                        source_name: self.source.name.clone(),
+                        header: "authorization".to_owned(),
+                    }
+                })?;
+            value.set_sensitive(true);
+            request = request.header(reqwest::header::AUTHORIZATION, value);
+        }
 
         for (name, value) in stream_headers {
             let header = HeaderName::try_from(name.as_str()).map_err(|_| HttpError::Header {

@@ -127,6 +127,17 @@ pub enum Auth {
         /// Where to put it.
         location: ApiKeyLocation,
     },
+    /// OAuth 2.0 client credentials (RFC 6749 section 4.4). A token is
+    /// requested from `token_url` before the first request, reused, and
+    /// requested again when the API answers 401.
+    OAuth2ClientCredentials {
+        /// Where the token is requested. HTTPS, or HTTP on a loopback address.
+        token_url: url::Url,
+        /// The client id.
+        client_id: SecretRef,
+        /// The client secret.
+        client_secret: SecretRef,
+    },
 }
 
 impl Auth {
@@ -137,6 +148,11 @@ impl Auth {
             Self::Bearer(token) => vec![token],
             Self::Basic { username, password } => vec![username, password],
             Self::ApiKey { value, .. } => vec![value],
+            Self::OAuth2ClientCredentials {
+                client_id,
+                client_secret,
+                ..
+            } => vec![client_id, client_secret],
         }
     }
 }
@@ -278,6 +294,16 @@ pub enum ConfigError {
         value: String,
         /// The parse failure.
         cause: url::ParseError,
+    },
+    /// A token URL was not a URL, or would send the client secret in clear.
+    #[error("source `{source_name}` has an unusable token_url `{value}`: {cause}")]
+    TokenUrl {
+        /// The source that declared it.
+        source_name: String,
+        /// What was written.
+        value: String,
+        /// What is wrong with it.
+        cause: String,
     },
     /// A source's budget block was invalid.
     #[error("source `{source_name}`: {source}")]
@@ -576,7 +602,7 @@ fn build_source(
     Ok(Source {
         name: name.to_owned(),
         base_url,
-        auth: build_auth(raw.auth.as_ref()),
+        auth: build_auth(name, raw.auth.as_ref())?,
         headers: raw::scalars(&raw.headers),
         budget,
         conditional_requests: raw.conditional_requests.unwrap_or(true),
@@ -588,8 +614,8 @@ fn build_source(
     })
 }
 
-fn build_auth(raw: Option<&RawAuth>) -> Auth {
-    match raw {
+fn build_auth(source_name: &str, raw: Option<&RawAuth>) -> Result<Auth, ConfigError> {
+    Ok(match raw {
         None | Some(RawAuth::None) => Auth::None,
         Some(RawAuth::Bearer { token }) => Auth::Bearer(token.clone()),
         Some(RawAuth::Basic { username, password }) => Auth::Basic {
@@ -605,6 +631,40 @@ fn build_auth(raw: Option<&RawAuth>) -> Auth {
             value: value.clone(),
             location: *location,
         },
+        Some(RawAuth::OAuth2ClientCredentials {
+            token_url,
+            client_id,
+            client_secret,
+        }) => Auth::OAuth2ClientCredentials {
+            token_url: token_url_of(source_name, token_url)?,
+            client_id: client_id.clone(),
+            client_secret: client_secret.clone(),
+        },
+    })
+}
+
+/// The client secret travels in the token request's body, so the token URL is
+/// HTTPS. Plain HTTP is accepted only on a loopback address: a test server or
+/// a local proxy, where nothing crosses a network.
+fn token_url_of(source_name: &str, value: &str) -> Result<url::Url, ConfigError> {
+    let refuse = |cause: String| ConfigError::TokenUrl {
+        source_name: source_name.to_owned(),
+        value: value.to_owned(),
+        cause,
+    };
+    let url = url::Url::parse(value).map_err(|e| refuse(e.to_string()))?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if loopback => Ok(url),
+        scheme => Err(refuse(format!(
+            "scheme `{scheme}` would send the client secret unencrypted"
+        ))),
     }
 }
 

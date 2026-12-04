@@ -19,7 +19,7 @@ sources:
   github:
     base_url: https://api.github.com
     auth:
-      type: bearer            # none | bearer | basic | api_key
+      type: bearer            # none | bearer | basic | api_key | oauth2_client_credentials
       token: ${GITHUB_TOKEN}  # ${ENV}, file:/path, or an inline literal (linted)
     headers:
       Accept: application/vnd.github+json
@@ -38,6 +38,24 @@ sources:
       initial_backoff: 1s
       max_backoff: 5m
 ```
+
+### OAuth 2.0 client credentials
+
+```yaml
+    auth:
+      type: oauth2_client_credentials
+      token_url: https://login.example.com/oauth2/token
+      client_id: ${APP_CLIENT_ID}
+      client_secret: ${APP_CLIENT_SECRET}
+```
+
+siphon posts `grant_type=client_credentials` with the client id and secret as
+a form to `token_url` before the source's first request, and sends the
+`access_token` it gets back as a bearer token. The token is reused until the
+API answers 401. siphon then requests a new token and repeats the request once.
+A second 401, or a token request the endpoint refuses, is a fatal response like
+any other. The token URL must be HTTPS, or HTTP on a loopback address, because
+the secret travels in the request body.
 
 ## Streams
 
