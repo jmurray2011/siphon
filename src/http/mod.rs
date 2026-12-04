@@ -366,10 +366,17 @@ impl SourceClient {
         // carries the upstream's own pagination parameters, and re-adding ours
         // would fight with them.
         if let Some(absolute) = &page.absolute_url {
-            let mut url = Url::parse(absolute).map_err(|e| HttpError::Url {
-                stream: stream.name.clone(),
-                cause: e.to_string(),
-            })?;
+            // Some APIs hand back a path rather than a full URL (Salesforce's
+            // nextRecordsUrl). Joined to base_url it names the same origin; a
+            // full URL replaces base_url and is checked below like any other.
+            let mut url = self
+                .source
+                .base_url
+                .join(absolute)
+                .map_err(|e| HttpError::Url {
+                    stream: stream.name.clone(),
+                    cause: e.to_string(),
+                })?;
             if url.origin() != self.source.base_url.origin() {
                 return Err(HttpError::ForeignOrigin {
                     stream: stream.name.clone(),

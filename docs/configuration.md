@@ -185,7 +185,8 @@ Cross-cutting on every strategy: `max_pages` (default 10,000), `stop_on_empty`
 (default true), `stop_on_seen_key` (default false, and linted - it is wrong for
 APIs that update records in place without moving them in sort order).
 
-A next URL from a `Link` header or a `next_url` body field is followed only on
+A next URL that is only a path is resolved against `base_url`. A next URL from
+a `Link` header or a `next_url` body field is followed only on
 the source's own origin (scheme, host and port of `base_url`). A next URL that
 points anywhere else ends the run with an error rather than send the source's
 credentials there. `end_path` is for time-based exports that hand out a next
