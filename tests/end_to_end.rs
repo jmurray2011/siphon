@@ -1108,3 +1108,42 @@ async fn a_child_stream_fetches_once_for_each_new_or_changed_parent_record() {
         "only the changed and the new parent are fetched again"
     );
 }
+
+const LOOKBACK_STREAM: &str = r"  - name: calls
+    source: api
+    freshness: 1h
+    request:
+      path: /calls
+    pagination:
+      strategy: none
+    records:
+      path: $.calls
+      primary_key: $.id
+      cursor:
+        field: $.started
+        type: rfc3339
+        param: since
+        lookback: 1d
+";
+
+#[tokio::test]
+async fn a_lookback_rewinds_the_mark_sent_but_not_the_mark_stored() {
+    let api = MockApi::spawn(|_| {
+        Reply::json(r#"{"calls":[{"id":"1","started":"2021-05-05T10:00:00Z"}]}"#)
+    })
+    .await;
+    let fixture = fixture(&api.base_url(), LOOKBACK_STREAM);
+    let app = app(&fixture).await;
+
+    sync(&app, "calls", false).await;
+    let second = sync(&app, "calls", false).await;
+    assert_eq!(second.status, RunStatus::Ok, "{second:?}");
+    assert_eq!(second.records_new, 0, "re-seen records are not rewritten");
+
+    let sent = api.requests()[1].param("since").map(str::to_owned);
+    let sent = sent.expect("the second run sends a mark");
+    assert_eq!(instant(&sent), instant("2021-05-04T10:00:00Z"), "{sent}");
+
+    let checkpoint = app.store.checkpoint("calls").await.expect("checkpoint");
+    assert_eq!(checkpoint.cursor_val.as_deref(), Some("2021-05-05T10:00:00Z"));
+}

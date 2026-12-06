@@ -1360,6 +1360,21 @@ streams:
     }
 
     #[test]
+    fn a_lookback_parses() {
+        let text = MINIMAL.replace("        param: since\n", "        param: since\n        lookback: 1d\n");
+        let config = parse(&text);
+        let cursor = config.stream("issues").and_then(|s| s.records.cursor()).expect("cursor");
+        assert_eq!(cursor.lookback(), Some(Duration::from_secs(86_400)));
+    }
+
+    #[test]
+    fn a_lookback_is_for_timestamp_cursors_that_are_not_windowed() {
+        let text = windowed(MINIMAL).replace("        window: 30d\n", "        window: 30d\n        lookback: 1d\n");
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("lookback"), "{err}");
+    }
+
+    #[test]
     fn an_unsupported_version_is_refused() {
         let text = MINIMAL.replace("version: 1", "version: 2");
         assert!(matches!(
