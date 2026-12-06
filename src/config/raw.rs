@@ -211,6 +211,10 @@ pub struct RawStream {
     /// twenty copies of it existing anywhere.
     #[serde(default)]
     pub for_each: BTreeMap<String, Vec<Scalar>>,
+    /// Makes this a child stream: one walk per new or changed record of
+    /// another stream.
+    #[serde(default)]
+    pub parent: Option<RawParent>,
     /// How to walk pages.
     pub pagination: PaginationConfig,
     /// How to find records in the response.
@@ -221,6 +225,16 @@ pub struct RawStream {
     /// Consecutive fatal failures on one page before it is quarantined.
     #[serde(default)]
     pub quarantine_after: Option<u32>,
+}
+
+/// The `parent` block of a child stream.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawParent {
+    /// The stream whose records drive this one.
+    pub stream: String,
+    /// JSONPath into a parent record, giving the value for `{{ parent }}`.
+    pub key: String,
 }
 
 /// Which way a stream walks the upstream collection.

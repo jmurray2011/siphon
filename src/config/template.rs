@@ -32,6 +32,9 @@ pub const CURSOR: &str = "cursor";
 /// The built-in placeholder that carries the far end of a windowed walk.
 pub const WINDOW_END: &str = "window_end";
 
+/// The built-in placeholder that carries a child stream's parent key.
+pub const PARENT: &str = "parent";
+
 /// Substitutes `{{ name }}` placeholders from `vars`.
 ///
 /// # Errors

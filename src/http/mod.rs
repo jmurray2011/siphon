@@ -391,7 +391,14 @@ impl SourceClient {
         let mut url = self.source.base_url.clone();
         {
             let base_path = url.path().trim_end_matches('/').to_owned();
-            let suffix = &stream.request.path;
+            let vars = request_vars(cursor, extra);
+            let suffix = if stream.request.is_templated() && stream.request.path.contains("{{") {
+                crate::config::template::render(&stream.request.path, &vars)
+                    .unwrap_or_else(|_| stream.request.path.clone())
+            } else {
+                stream.request.path.clone()
+            };
+            let suffix = &suffix;
             let joined = if suffix.starts_with('/') {
                 format!("{base_path}{suffix}")
             } else {

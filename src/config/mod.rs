@@ -217,6 +217,29 @@ pub struct Stream {
     pub records: RecordSpec,
     /// Consecutive fatal failures on one page before it is quarantined.
     pub quarantine_after: u32,
+    /// The stream whose records drive this one, for a child stream.
+    pub parent: Option<ParentSpec>,
+}
+
+/// Where a child stream's `{{ parent }}` comes from.
+#[derive(Debug)]
+pub struct ParentSpec {
+    /// The parent stream's name.
+    pub stream: String,
+    key: serde_json_path::JsonPath,
+}
+
+impl ParentSpec {
+    /// The `{{ parent }}` value for one parent record, if its key is a scalar.
+    #[must_use]
+    pub fn key_of(&self, payload: &serde_json::Value) -> Option<String> {
+        match self.key.query(payload).first()? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    }
 }
 
 impl Stream {
@@ -528,6 +551,20 @@ impl Config {
             }
         }
 
+        for stream in &streams {
+            if let Some(parent) = &stream.parent {
+                if parent.stream == stream.name || !seen.contains(&parent.stream) {
+                    return Err(ConfigError::Request {
+                        stream: stream.name.clone(),
+                        message: format!(
+                            "parent `{}` is not another configured stream",
+                            parent.stream
+                        ),
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             store: build_store(raw.store)?,
             sources,
@@ -812,8 +849,8 @@ fn resolve_base_url(source_name: &str, declared: &str) -> Result<String, ConfigE
 /// Expands a `for_each` block into one raw stream per value.
 ///
 /// This is deliberately static: the values come from the config, not from
-/// fetched records, which is what separates it from the `parent:` key reserved
-/// for v0.3. A stream without `for_each` passes straight through.
+/// fetched records, which is what separates it from a `parent` block. A stream
+/// without `for_each` passes straight through.
 ///
 /// The expansion happens before anything is validated, so each product is
 /// checked exactly as if it had been written out by hand - which is the point.
@@ -904,7 +941,7 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
     let vars = raw::scalars(&raw.vars);
     let render = |text: &str, defer: bool| {
         let deferred: &[&str] = if defer {
-            &[template::CURSOR, template::WINDOW_END]
+            &[template::CURSOR, template::WINDOW_END, template::PARENT]
         } else {
             &[]
         };
@@ -940,21 +977,25 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
             Some(map_strings(body, &|s| render(s, true))?)
         }
     };
+    let path = render(&raw.request.path, true)?;
     let uses = |needle: &str| {
         let found = |s: &str| s.contains(needle);
-        params.values().any(|v| found(v)) || body.as_ref().is_some_and(|b| any_string(b, &found))
+        found(&path)
+            || params.values().any(|v| found(v))
+            || body.as_ref().is_some_and(|b| any_string(b, &found))
     };
     let interpolates_cursor = uses("{{ cursor }}");
     let uses_window_end = uses("{{ window_end }}");
+    let uses_parent = uses("{{ parent }}");
 
     let request = RequestSpec {
-        path: render(&raw.request.path, false)?,
+        path,
         params,
         headers: raw::scalars(&raw.request.headers),
         method: raw.request.method,
         body,
         interpolates_cursor,
-        templated: interpolates_cursor || uses_window_end,
+        templated: interpolates_cursor || uses_window_end || uses_parent,
     };
 
     let records = RecordSpec::from_config(&raw.records).map_err(|source| ConfigError::Records {
@@ -991,6 +1032,45 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
             });
         }
     }
+
+    let parent = match &raw.parent {
+        None if uses_parent => {
+            return Err(ConfigError::Request {
+                stream: raw.name.clone(),
+                message: "`{{ parent }}` needs a `parent` block naming the stream it comes from"
+                    .to_owned(),
+            })
+        }
+        None => None,
+        Some(declared) => {
+            if !uses_parent {
+                return Err(ConfigError::Request {
+                    stream: raw.name.clone(),
+                    message: "a `parent` stream needs `{{ parent }}` in the request, or every \
+                              parent record would fetch the same thing"
+                        .to_owned(),
+                });
+            }
+            if records.cursor().is_some() {
+                return Err(ConfigError::Request {
+                    stream: raw.name.clone(),
+                    message: "a child stream keeps no `records.cursor`: its mark is how far \
+                              through the parent's records it has got"
+                        .to_owned(),
+                });
+            }
+            let key = serde_json_path::JsonPath::parse(&declared.key).map_err(|e| {
+                ConfigError::Request {
+                    stream: raw.name.clone(),
+                    message: format!("`parent.key` is not a valid JSONPath: {e}"),
+                }
+            })?;
+            Some(ParentSpec {
+                stream: declared.stream.clone(),
+                key,
+            })
+        }
+    };
 
     let windowed = records
         .cursor()
@@ -1031,6 +1111,7 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
             .quarantine_after
             .unwrap_or(DEFAULT_QUARANTINE_AFTER)
             .max(1),
+        parent,
     })
 }
 
@@ -1227,21 +1308,29 @@ streams:
 "#;
 
     fn with_child(child: &str) -> String {
-        MINIMAL.replace("    write:\n      mode: upsert\n      soft_delete: false\n", "") + child
+        MINIMAL.replace(
+            "    write:\n      mode: upsert\n      soft_delete: false\n",
+            "",
+        ) + child
     }
 
     #[test]
     fn a_child_stream_parses() {
         let config = parse(&with_child(CHILD));
         let stream = config.stream("comments").expect("stream exists");
-        assert_eq!(stream.parent.as_ref().map(|p| p.stream.as_str()), Some("issues"));
+        assert_eq!(
+            stream.parent.as_ref().map(|p| p.stream.as_str()),
+            Some("issues")
+        );
         assert!(stream.request.is_templated());
     }
 
     #[test]
     fn a_parent_must_be_a_configured_stream() {
-        let err = Config::parse(&with_child(&CHILD.replace("stream: issues", "stream: nope")))
-            .unwrap_err();
+        let err = Config::parse(&with_child(
+            &CHILD.replace("stream: issues", "stream: nope"),
+        ))
+        .unwrap_err();
         assert!(format!("{err}").contains("nope"), "{err}");
     }
 
@@ -1254,7 +1343,10 @@ streams:
 
     #[test]
     fn the_parent_placeholder_needs_a_parent() {
-        let child = CHILD.replace("    parent:\n      stream: issues\n      key: $.number\n", "");
+        let child = CHILD.replace(
+            "    parent:\n      stream: issues\n      key: $.number\n",
+            "",
+        );
         let err = Config::parse(&with_child(&child)).unwrap_err();
         assert!(format!("{err}").contains("parent"), "{err}");
     }

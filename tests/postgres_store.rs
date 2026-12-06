@@ -233,3 +233,57 @@ async fn a_page_and_its_checkpoint_land_together_and_re_seeing_it_is_not_a_chang
         "an unseen key must not report as known"
     );
 }
+
+#[tokio::test]
+async fn parent_records_come_back_in_write_order_past_the_mark() {
+    let Some(conn) = conn_str() else {
+        eprintln!("skipped: SIPHON_TEST_POSTGRES is not set");
+        return;
+    };
+    let store = PgStore::connect(&conn).await.expect("connects");
+    let stream = &format!(
+        "pg_parents_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    for (json, millis) in [
+        (
+            r#"{"items":[{"id":"b","v":1},{"id":"a","v":1}]}"#,
+            1_700_000_000_000,
+        ),
+        (r#"{"items":[{"id":"c","v":1}]}"#, 1_700_000_001_000),
+    ] {
+        let at = Timestamp::from_millis(millis);
+        let page = PageWrite {
+            stream: stream.clone(),
+            records: records_from(json, at),
+            progress: Progress::Complete {
+                cursor_val: None,
+                success_at: at,
+            },
+            at,
+        };
+        SyncStore::write_page(&store, page).await.expect("writes");
+    }
+    let keys = |records: Vec<siphon::store::ParentRecord>| -> Vec<String> {
+        records.into_iter().map(|r| r.pk).collect()
+    };
+
+    let all = SyncStore::parent_records(&store, stream, None, 100)
+        .await
+        .expect("reads");
+    assert_eq!(keys(all.clone()), ["a", "b", "c"], "write time, then key");
+
+    // Past `a` but inside the same write time: the tie is broken by key, so
+    // `b` is not skipped.
+    let after_a = SyncStore::parent_records(&store, stream, Some(all[0].mark()), 100)
+        .await
+        .expect("reads");
+    assert_eq!(keys(after_a), ["b", "c"]);
+
+    let first = SyncStore::parent_records(&store, stream, None, 1)
+        .await
+        .expect("reads");
+    assert_eq!(keys(first), ["a"]);
+}

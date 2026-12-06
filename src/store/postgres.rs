@@ -686,6 +686,40 @@ impl PgStore {
     /// One statement with `= ANY`, rather than the row-at-a-time loop the SQLite
     /// target uses: there each query is a function call, here each would be a
     /// network round trip.
+    /// Up to `limit` records of `stream` stored after `after`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the query does.
+    pub async fn read_parent_records(
+        &self,
+        stream: &str,
+        after: Option<super::ParentMark>,
+        limit: u32,
+    ) -> Result<Vec<super::ParentRecord>, StoreError> {
+        let (at, pk) = after.map_or((i64::MIN, String::new()), |m| (m.fetched_at, m.pk));
+        let rows = self
+            .client
+            .lock()
+            .await
+            .query(
+                "SELECT pk, payload, fetched_at FROM _siphon_records
+                 WHERE stream = $1 AND (fetched_at > $2 OR (fetched_at = $2 AND pk > $3))
+                 ORDER BY fetched_at, pk
+                 LIMIT $4",
+                &[&stream, &at, &pk, &i64::from(limit)],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| super::ParentRecord {
+                pk: row.get(0),
+                payload: row.get(1),
+                fetched_at: row.get(2),
+            })
+            .collect())
+    }
+
     async fn read_any_known_key(&self, stream: &str, pks: Vec<String>) -> Result<bool, StoreError> {
         if pks.is_empty() {
             return Ok(false);
@@ -787,6 +821,15 @@ impl crate::sync::SyncStore for PgStore {
         pks: Vec<String>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send {
         self.read_any_known_key(stream, pks)
+    }
+
+    fn parent_records(
+        &self,
+        stream: &str,
+        after: Option<super::ParentMark>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<super::ParentRecord>, StoreError>> + Send {
+        self.read_parent_records(stream, after, limit)
     }
 }
 

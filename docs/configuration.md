@@ -205,11 +205,54 @@ streams:
 Each expansion gets the value added to its `vars`, so it reaches the path, the
 params and the name. Expansion happens before validation, so every product is
 checked exactly as if it had been typed out. The values come from the config,
-which is what separates this from the `parent:` key reserved for v0.3 - that one
+which is what separates this from a `parent` block (see Child streams), which
 expands over records the API returns.
 
 `for_each` takes one variable. Two tiers of freshness means two blocks, which is
 also the honest way to write it.
+
+## Child streams
+
+Some data is only reachable one parent at a time: the transcript of a call,
+the comments on an issue. A `parent` block makes a stream walk once for each
+record of another stream:
+
+```yaml
+  - name: transcripts
+    source: calls_api
+    freshness: 1h
+    parent:
+      stream: calls             # another stream in this config
+      key: $.metaData.id        # JSONPath into each parent record
+    request:
+      method: post
+      path: /v2/calls/transcript
+      body:
+        filter:
+          callIds: ["{{ parent }}"]
+    pagination:
+      strategy: cursor
+      cursor_param: cursor
+      cursor_path: $.records.cursor
+    records:
+      path: $.callTranscripts
+      primary_key: $.callId
+```
+
+A run reads the parent's records that were written new or changed since the
+child's mark, oldest first, and walks the child request once for each, with
+`{{ parent }}` (allowed in the path, params and body) set to that record's key.
+The mark moves past each parent record in the same transaction as the child
+records it produced, so a crash re-walks at most the one in flight. A walk that
+gives up ends the run on the record before it, to be retried; a walk cut short
+by quarantine moves past it, so one poisoned record does not block the rest. A
+run with nothing new is a current stream, not a failed one.
+
+A child stream declares no `records.cursor` - its mark is its place in the
+parent's records - and `{{ parent }}` must appear in its request. It runs on its
+own `freshness`, independently of the parent: a parent record is picked up by
+the first child run after it lands. `siphon test` tries a child request against
+the parent's oldest stored record.
 
 ## A private base URL
 

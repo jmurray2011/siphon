@@ -1079,7 +1079,12 @@ async fn a_child_stream_fetches_once_for_each_new_or_changed_parent_record() {
         api.requests()
             .iter()
             .filter(|r| r.path == "/transcripts")
-            .map(|r| body_of(r)["filter"]["ids"][0].as_str().unwrap_or_default().to_owned())
+            .map(|r| {
+                body_of(r)["filter"]["ids"][0]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect()
     };
 

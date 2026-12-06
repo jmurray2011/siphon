@@ -19,8 +19,8 @@ use crate::governor::Governor;
 use crate::http::{HttpError, Response, ResponseClass, SourceClient};
 use crate::pagination::{Advance, PageOutcome, PageState, StopReason};
 use crate::store::{
-    Checkpoint, PageWrite, Progress, QuarantinedPage, RunRecord, RunStatus, Store, StoreError,
-    Validator,
+    Checkpoint, PageWrite, ParentMark, ParentRecord, Progress, QuarantinedPage, RunRecord,
+    RunStatus, Store, StoreError, Validator,
 };
 
 /// How many times one page will re-wait on a rate limit before the run gives up.
@@ -29,6 +29,9 @@ use crate::store::{
 /// unbounded either: an API that 429s every request would otherwise hold a
 /// worker forever while its deficit tells the governor to keep funding it.
 const MAX_RATE_LIMIT_WAITS: u32 = 10;
+
+/// How many parent records a child stream reads from the store at a time.
+const PARENT_BATCH: u32 = 100;
 
 /// Pause between attempts at a page that failed fatally, before quarantine.
 const FATAL_RETRY_PAUSE: Duration = Duration::from_millis(250);
@@ -229,6 +232,15 @@ pub trait SyncStore {
         stream: &str,
         pks: Vec<String>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Up to `limit` records of a parent stream written after `after`, in
+    /// write order, which is what a child stream walks.
+    fn parent_records(
+        &self,
+        stream: &str,
+        after: Option<ParentMark>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ParentRecord>, StoreError>> + Send;
 }
 
 impl SyncStore for Store {
@@ -313,6 +325,15 @@ impl SyncStore for Store {
     ) -> impl Future<Output = Result<bool, StoreError>> + Send {
         Self::any_known_key(self, stream, pks)
     }
+
+    fn parent_records(
+        &self,
+        stream: &str,
+        after: Option<ParentMark>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ParentRecord>, StoreError>> + Send {
+        Self::parent_records(self, stream, after, limit)
+    }
 }
 
 /// Drives streams against their sources.
@@ -365,12 +386,25 @@ impl<S: SyncStore> SyncWorker<S> {
             .begin_run(&stream.name, started_at, options.deficit)
             .await?;
 
+        if stream.parent.is_some() {
+            let report = match self.run_children(stream, &client).await {
+                Ok(report) => report,
+                Err(SyncError::Store(e)) => return Err(SyncError::Store(e)),
+                Err(other) => {
+                    let mut report = RunReport::new();
+                    report.error = Some(other.to_string());
+                    report
+                }
+            };
+            return self.close_run(run_id, report).await;
+        }
+
         // A windowed stream that is behind walks window after window in one
         // run until a window reaches now; anything else walks once.
         let mut report: Option<RunReport> = None;
         let mut options = options;
         loop {
-            let walked = match self.walk(stream, &client, options).await {
+            let walked = match self.walk(stream, &client, options, None).await {
                 Ok(walked) => walked,
                 Err(SyncError::Store(e)) => return Err(SyncError::Store(e)),
                 Err(other) => {
@@ -390,7 +424,10 @@ impl<S: SyncStore> SyncWorker<S> {
             options.full = false;
         }
         let report = report.unwrap_or_else(RunReport::new);
+        self.close_run(run_id, report).await
+    }
 
+    async fn close_run(&self, run_id: i64, report: RunReport) -> Result<RunReport, SyncError> {
         self.store
             .finish_run(RunRecord {
                 id: run_id,
@@ -410,12 +447,90 @@ impl<S: SyncStore> SyncWorker<S> {
         Ok(report)
     }
 
+    /// Walks a child stream once for each parent record written since its
+    /// mark, oldest first, moving the mark past each one as its walk lands.
+    ///
+    /// A walk that gives up stops the run with the mark on the record before
+    /// it, so the next run retries that record rather than skipping it.
+    async fn run_children(
+        &self,
+        stream: &Arc<Stream>,
+        client: &Arc<SourceClient>,
+    ) -> Result<RunReport, SyncError> {
+        let Some(parent) = &stream.parent else {
+            return Ok(RunReport::new());
+        };
+        let checkpoint = self.store.checkpoint(&stream.name).await?;
+        let mut after = checkpoint
+            .cursor_val
+            .as_deref()
+            .and_then(|raw| raw.parse::<ParentMark>().ok());
+        let mut report: Option<RunReport> = None;
+
+        'batches: loop {
+            let batch = self
+                .store
+                .parent_records(&parent.stream, after.clone(), PARENT_BATCH)
+                .await?;
+            let last_batch = batch.len() < PARENT_BATCH as usize;
+            for record in batch {
+                let mark = record.mark();
+                after = Some(mark.clone());
+                let payload = serde_json::from_str(&record.payload).unwrap_or_default();
+                let Some(key) = parent.key_of(&payload) else {
+                    warn!(
+                        stream = %stream.name,
+                        parent = %record.pk,
+                        "parent record has no scalar key; skipped"
+                    );
+                    self.store
+                        .finish_walk(&stream.name, Some(mark.to_string()), None)
+                        .await?;
+                    continue;
+                };
+                let child = Child {
+                    key,
+                    mark: mark.to_string(),
+                };
+                let walked = self
+                    .walk(stream, client, RunOptions::default(), Some(&child))
+                    .await?;
+                let gave_up = walked.status == RunStatus::Failed;
+                report = Some(match report {
+                    Some(so_far) => so_far.followed_by(walked),
+                    None => walked,
+                });
+                if gave_up {
+                    break 'batches;
+                }
+            }
+            if last_batch {
+                break;
+            }
+        }
+
+        // Nothing due is a stream that is current, not one that failed.
+        Ok(match report {
+            Some(report) => report,
+            None => {
+                let at = self.clock.now();
+                self.store.finish_walk(&stream.name, None, Some(at)).await?;
+                let mut report = RunReport::new();
+                report.status = RunStatus::Ok;
+                report.success_at = Some(at);
+                report.stop_reason = Some("no_parent_changes".to_owned());
+                report
+            }
+        })
+    }
+
     #[allow(clippy::too_many_lines)] // The walk is one story; splitting it hides the control flow.
     async fn walk(
         &self,
         stream: &Arc<Stream>,
         client: &Arc<SourceClient>,
         options: RunOptions,
+        child: Option<&Child>,
     ) -> Result<RunReport, SyncError> {
         let mut report = RunReport::new();
         let source = client.source();
@@ -442,7 +557,9 @@ impl<S: SyncStore> SyncWorker<S> {
             .cursor()
             .and_then(CursorSpec::window)
             .is_some();
-        let resumed = resumed.filter(|_| !windowed);
+        // A child walk's resume point belonged to whichever parent record it
+        // was on, so it is not carried over either.
+        let resumed = resumed.filter(|_| !windowed && child.is_none());
         let mut state = resumed
             .clone()
             .unwrap_or_else(|| stream.paginator.initial());
@@ -451,7 +568,9 @@ impl<S: SyncStore> SyncWorker<S> {
         // *previous* walk finished on, and it is what makes this walk cheap. It
         // is rendered in whatever shape the upstream accepts, which is often
         // narrower than the shape it emits.
-        let cursor_param_value = if windowed {
+        let cursor_param_value = if child.is_some() {
+            None
+        } else if windowed {
             let stored = checkpoint.cursor_val.as_deref().filter(|_| !options.full);
             outgoing_cursor(stream, stored)
         } else if options.full || !stream.is_incremental() {
@@ -464,7 +583,13 @@ impl<S: SyncStore> SyncWorker<S> {
             checkpoint.cursor_val.as_deref().filter(|_| !options.full),
             self.clock.now(),
         );
-        let extra = window_vars(window.as_ref());
+        let mut extra = window_vars(window.as_ref());
+        if let Some(child) = child {
+            extra.insert(
+                crate::config::template::PARENT.to_owned(),
+                child.key.clone(),
+            );
+        }
         let mut high_water = stream
             .records
             .cursor()
@@ -480,6 +605,7 @@ impl<S: SyncStore> SyncWorker<S> {
         // A `post` has no cacheable URL to hang a validator on.
         let mut conditional = resumed.is_none()
             && !windowed
+            && child.is_none()
             && stream.request.method() == Method::Get
             && (incremental || stream.paginator.is_single_request());
         let mut truncated = false;
@@ -662,9 +788,10 @@ impl<S: SyncStore> SyncWorker<S> {
                 // A walked window is covered up to its end, whatever the
                 // newest record in it says.
                 Advance::Done(_) => Progress::Complete {
-                    cursor_val: match &window {
-                        Some(window) => Some(window.mark.clone()),
-                        None => high_water.as_ref().map(|c| c.as_str().to_owned()),
+                    cursor_val: match (child, &window) {
+                        (Some(child), _) => Some(child.mark.clone()),
+                        (None, Some(window)) => Some(window.mark.clone()),
+                        (None, None) => high_water.as_ref().map(|c| c.as_str().to_owned()),
                     },
                     success_at: at,
                 },
@@ -705,10 +832,12 @@ impl<S: SyncStore> SyncWorker<S> {
         if report.success_at.is_none() {
             let at = self.clock.now();
             // A window left part-walked keeps its old mark and is walked again.
-            let mark = if windowed {
-                None
-            } else {
-                high_water.as_ref().map(|c| c.as_str().to_owned())
+            // A parent record whose walk was cut short by quarantine is passed:
+            // the gap is recorded, and retrying it would block every later one.
+            let mark = match child {
+                Some(child) => Some(child.mark.clone()),
+                None if windowed => None,
+                None => high_water.as_ref().map(|c| c.as_str().to_owned()),
             };
             self.store.finish_walk(&stream.name, mark, Some(at)).await?;
             report.success_at = Some(at);
@@ -861,7 +990,23 @@ impl<S: SyncStore> SyncWorker<S> {
         // placeholder verbatim, which is exactly the mistake `siphon test`
         // exists to catch before it reaches the database.
         let cursor = outgoing_cursor(stream, None);
-        let extra = window_vars(window_for(stream, None, self.clock.now()).as_ref());
+        let mut extra = window_vars(window_for(stream, None, self.clock.now()).as_ref());
+        // A child stream is tried against its parent's oldest stored record.
+        if let Some(parent) = &stream.parent {
+            let first = self.store.parent_records(&parent.stream, None, 1).await?;
+            let key = first
+                .first()
+                .and_then(|r| serde_json::from_str(&r.payload).ok())
+                .and_then(|payload| parent.key_of(&payload));
+            let Some(key) = key else {
+                report.error = Some(format!(
+                    "no stored `{}` record to try a child request with; sync it first",
+                    parent.stream
+                ));
+                return Ok(report);
+            };
+            extra.insert(crate::config::template::PARENT.to_owned(), key);
+        }
 
         while report.pages < max_pages {
             let page_request = stream.paginator.request_for(&state);
@@ -921,6 +1066,14 @@ impl<S: SyncStore> SyncWorker<S> {
         }
         Ok(report)
     }
+}
+
+/// The parent record a child walk is for.
+struct Child {
+    /// The value for `{{ parent }}`.
+    key: String,
+    /// The mark that records this parent record as walked.
+    mark: String,
 }
 
 /// What one page's fetch loop concluded.

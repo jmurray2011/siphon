@@ -641,6 +641,38 @@ impl Store {
         .await
     }
 
+    /// Up to `limit` records of `stream` stored after `after`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the query fails.
+    pub async fn parent_records(
+        &self,
+        stream: &str,
+        after: Option<ParentMark>,
+        limit: u32,
+    ) -> Result<Vec<ParentRecord>, StoreError> {
+        let stream = stream.to_owned();
+        let (at, pk) = after.map_or((i64::MIN, String::new()), |m| (m.fetched_at, m.pk));
+        self.call(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT pk, payload, fetched_at FROM _siphon_records
+                 WHERE stream = ?1 AND (fetched_at > ?2 OR (fetched_at = ?2 AND pk > ?3))
+                 ORDER BY fetched_at, pk
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![stream, at, pk, limit], |row| {
+                Ok(ParentRecord {
+                    pk: row.get(0)?,
+                    payload: row.get(1)?,
+                    fetched_at: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
     /// How many records a stream has stored.
     ///
     /// # Errors
@@ -893,6 +925,57 @@ pub struct RunSummary {
     pub ended_at: Option<Timestamp>,
     /// The failure, if it failed.
     pub error: Option<String>,
+}
+
+/// A parent record a child stream has yet to walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentRecord {
+    /// Its primary key.
+    pub pk: String,
+    /// Its payload, as stored.
+    pub payload: String,
+    /// When it was last written new or changed, in unix milliseconds.
+    pub fetched_at: i64,
+}
+
+impl ParentRecord {
+    /// The position just past this record.
+    #[must_use]
+    pub fn mark(&self) -> ParentMark {
+        ParentMark {
+            fetched_at: self.fetched_at,
+            pk: self.pk.clone(),
+        }
+    }
+}
+
+/// How far a child stream has got through its parent's records: the last
+/// one walked, ordered by write time and then key, since one page's records
+/// share a write time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentMark {
+    /// The parent record's write time, in unix milliseconds.
+    pub fetched_at: i64,
+    /// The parent record's primary key.
+    pub pk: String,
+}
+
+impl std::fmt::Display for ParentMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.fetched_at, self.pk)
+    }
+}
+
+impl std::str::FromStr for ParentMark {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (at, pk) = raw.split_once('/').unwrap_or((raw, ""));
+        Ok(Self {
+            fetched_at: at.parse()?,
+            pk: pk.to_owned(),
+        })
+    }
 }
 
 /// A page that failed fatally and was skipped.
@@ -1535,6 +1618,18 @@ impl crate::sync::SyncStore for Mirror {
         match self {
             Self::Sqlite(s) => crate::sync::SyncStore::any_known_key(s, stream, pks).await,
             Self::Postgres(s) => crate::sync::SyncStore::any_known_key(&**s, stream, pks).await,
+        }
+    }
+
+    async fn parent_records(
+        &self,
+        stream: &str,
+        after: Option<ParentMark>,
+        limit: u32,
+    ) -> Result<Vec<ParentRecord>, StoreError> {
+        match self {
+            Self::Sqlite(s) => s.parent_records(stream, after, limit).await,
+            Self::Postgres(s) => s.read_parent_records(stream, after, limit).await,
         }
     }
 }
