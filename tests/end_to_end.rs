@@ -835,3 +835,90 @@ async fn test_command_fetches_without_writing() {
         "`siphon test` must not touch the store"
     );
 }
+
+const POST_STREAM: &str = r#"  - name: calls
+    source: api
+    freshness: 15m
+    request:
+      method: post
+      path: /calls/search
+      body:
+        filter:
+          from: "{{ cursor }}"
+        fields: [id, started]
+    pagination:
+      strategy: cursor
+      cursor_param: cursor
+      cursor_path: $.records.cursor
+    records:
+      path: $.calls
+      primary_key: $.id
+      cursor:
+        field: $.started
+        type: rfc3339
+        initial: "2020-01-01T00:00:00Z"
+"#;
+
+fn body_of(request: &common::Request) -> serde_json::Value {
+    serde_json::from_str(&request.body).expect("request body is JSON")
+}
+
+#[tokio::test]
+async fn a_post_stream_sends_its_body_with_the_mark_and_the_page_token_inside() {
+    let api = MockApi::spawn(|request| {
+        if request.method != "POST" || request.header("content-type") != Some("application/json")
+        {
+            return Reply::status(405);
+        }
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap_or_default();
+        match body.get("cursor").and_then(serde_json::Value::as_str) {
+            None => Reply::json(
+                r#"{"calls":[{"id":"1","started":"2021-01-01T00:00:00Z"}],"records":{"cursor":"p2"}}"#,
+            ),
+            Some("p2") => Reply::json(r#"{"calls":[{"id":"2","started":"2021-02-01T00:00:00Z"}]}"#),
+            Some(_) => Reply::status(400),
+        }
+    })
+    .await;
+
+    let fixture = fixture(&api.base_url(), POST_STREAM);
+    let app = app(&fixture).await;
+
+    let first = sync(&app, "calls", false).await;
+    assert_eq!(first.status, RunStatus::Ok, "{first:?}");
+    assert_eq!(first.records_new, 2);
+
+    let requests = api.requests();
+    let page_one = body_of(&requests[0]);
+    let page_two = body_of(&requests[1]);
+    assert_eq!(page_one["filter"]["from"], "2020-01-01T00:00:00Z");
+    assert_eq!(page_one["fields"], serde_json::json!(["id", "started"]));
+    assert!(page_one.get("cursor").is_none(), "{page_one}");
+    assert_eq!(page_two["cursor"], "p2");
+    assert_eq!(page_two["filter"]["from"], "2020-01-01T00:00:00Z");
+    assert!(
+        requests.iter().all(|r| r.query.is_empty()),
+        "a POST stream carries its paging in the body, not the query"
+    );
+
+    sync(&app, "calls", false).await;
+    let third = body_of(&api.requests()[2]);
+    assert_eq!(third["filter"]["from"], "2021-02-01T00:00:00Z");
+}
+
+#[tokio::test]
+async fn test_sends_a_post_body_too() {
+    let api = MockApi::spawn(|_| Reply::json(r#"{"calls":[{"id":"1","started":"2021-01-01T00:00:00Z"}]}"#))
+        .await;
+    let fixture = fixture(&api.base_url(), POST_STREAM);
+    let app = App::build(&fixture.config_path, Storage::Ephemeral)
+        .await
+        .expect("app builds");
+    let handle = app.stream("calls").expect("stream is configured");
+    let probe = app.worker.probe(&handle, 1).await.expect("probe runs");
+
+    assert_eq!(probe.records.len(), 1);
+    let request = &api.requests()[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(body_of(request)["filter"]["from"], "2020-01-01T00:00:00Z");
+}

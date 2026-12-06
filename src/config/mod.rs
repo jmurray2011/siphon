@@ -1020,6 +1020,32 @@ streams:
     }
 
     #[test]
+    fn a_body_needs_a_post() {
+        let text = MINIMAL.replace(
+            "      path: /repos/{{ owner }}/{{ repo }}/issues\n",
+            "      path: /repos/{{ owner }}/{{ repo }}/issues\n      body: {q: x}\n",
+        );
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("`body`"), "{err}");
+    }
+
+    #[test]
+    fn a_post_body_resolves_vars_and_defers_the_cursor() {
+        let text = MINIMAL.replace(
+            "      path: /repos/{{ owner }}/{{ repo }}/issues\n",
+            "      method: post\n      path: /repos/{{ owner }}/{{ repo }}/issues\n      body: {repo: \"{{ repo }}\", since: \"{{ cursor }}\"}\n",
+        );
+        let text = text.replace("        param: since\n", "        initial: \"2020-01-01T00:00:00Z\"\n");
+        let config = parse(&text);
+        let stream = config.stream("issues").expect("stream exists");
+        assert_eq!(
+            stream.request.body(),
+            Some(&serde_json::json!({"repo": "rust", "since": "{{ cursor }}"}))
+        );
+        assert!(stream.request.interpolates_cursor());
+    }
+
+    #[test]
     fn an_unsupported_version_is_refused() {
         let text = MINIMAL.replace("version: 1", "version: 2");
         assert!(matches!(
