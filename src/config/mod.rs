@@ -1132,6 +1132,46 @@ streams:
         assert!(stream.request.interpolates_cursor());
     }
 
+    fn windowed(text: &str) -> String {
+        text.replace(
+            "        sort: updated\n",
+            "        sort: updated\n        since: \"{{ cursor }}\"\n        until: \"{{ window_end }}\"\n",
+        )
+        .replace(
+            "        param: since\n",
+            "        initial: \"2020-01-01T00:00:00Z\"\n        window: 30d\n",
+        )
+    }
+
+    #[test]
+    fn a_windowed_cursor_parses() {
+        let config = parse(&windowed(MINIMAL));
+        let stream = config.stream("issues").expect("stream exists");
+        let cursor = stream.records.cursor().expect("cursor");
+        assert_eq!(cursor.window(), Some(Duration::from_secs(30 * 86_400)));
+    }
+
+    #[test]
+    fn window_end_needs_a_window() {
+        let text = windowed(MINIMAL).replace("        window: 30d\n", "");
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("window"), "{err}");
+    }
+
+    #[test]
+    fn a_window_needs_window_end_in_the_request() {
+        let text = windowed(MINIMAL).replace("        until: \"{{ window_end }}\"\n", "");
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("window_end"), "{err}");
+    }
+
+    #[test]
+    fn a_window_needs_an_initial_mark_it_can_read() {
+        let text = windowed(MINIMAL).replace("2020-01-01T00:00:00Z", "last tuesday");
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("initial"), "{err}");
+    }
+
     #[test]
     fn an_unsupported_version_is_refused() {
         let text = MINIMAL.replace("version: 1", "version: 2");

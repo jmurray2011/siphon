@@ -924,3 +924,89 @@ async fn test_sends_a_post_body_too() {
     assert_eq!(request.method, "POST");
     assert_eq!(body_of(request)["filter"]["from"], "2020-01-01T00:00:00Z");
 }
+
+const WINDOW_STREAM: &str = r#"  - name: changes
+    source: api
+    freshness: 2h
+    request:
+      path: /changes
+      params:
+        from: "{{ cursor }}"
+        to: "{{ window_end }}"
+    pagination:
+      strategy: none
+    records:
+      path: $.items
+      primary_key: $.id
+      cursor:
+        field: $.modified
+        type: rfc3339
+        format: "%Y-%m-%dT%H:%M:%S%.3fZ"
+        initial: "2020-01-01T00:00:00.000Z"
+        window: 1000d
+"#;
+
+fn instant(raw: &str) -> jiff::Timestamp {
+    raw.parse().unwrap_or_else(|e| panic!("{raw} is not a timestamp: {e}"))
+}
+
+#[tokio::test]
+async fn a_windowed_stream_walks_capped_windows_back_to_back_until_it_reaches_now() {
+    let api = MockApi::spawn(|request| {
+        // The upstream refuses a range wider than the window, as the APIs that
+        // need this do.
+        let (Some(from), Some(to)) = (request.param("from"), request.param("to")) else {
+            return Reply::status(404);
+        };
+        let span = instant(to).duration_since(instant(from));
+        if span > jiff::SignedDuration::from_hours(1000 * 24) {
+            return Reply::status(400);
+        }
+        if from == "2020-01-01T00:00:00.000Z" {
+            // A record whose timestamp carries no offset still lands.
+            return Reply::json(r#"{"items":[{"id":"A","modified":"2021-03-01T00:00:00.000"}]}"#);
+        }
+        Reply::json(r#"{"items":[]}"#)
+    })
+    .await;
+
+    let fixture = fixture(&api.base_url(), WINDOW_STREAM);
+    let app = app(&fixture).await;
+    let before = jiff::Timestamp::now();
+    let report = sync(&app, "changes", false).await;
+    assert_eq!(report.status, RunStatus::Ok, "{report:?}");
+    assert_eq!(report.records_new, 1);
+
+    let ranges: Vec<(String, String)> = api
+        .requests()
+        .iter()
+        .map(|r| {
+            (
+                r.param("from").unwrap_or_default().to_owned(),
+                r.param("to").unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ranges[..2],
+        [
+            ("2020-01-01T00:00:00.000Z".to_owned(), "2022-09-27T00:00:00.000Z".to_owned()),
+            ("2022-09-27T00:00:00.000Z".to_owned(), "2025-06-23T00:00:00.000Z".to_owned()),
+        ],
+        "each capped window starts where the last one ended"
+    );
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(ranges[2].0, "2025-06-23T00:00:00.000Z");
+    let last_end = instant(&ranges[2].1);
+    assert!(last_end >= before.round(jiff::Unit::Millisecond).unwrap() - jiff::SignedDuration::from_secs(1));
+    assert!(last_end <= jiff::Timestamp::now());
+
+    // The mark is the end of the last window walked, not the newest record.
+    let checkpoint = app.store.checkpoint("changes").await.expect("checkpoint");
+    let stored = checkpoint.cursor_val.expect("a mark is stored");
+    assert_eq!(instant(&stored), last_end);
+
+    sync(&app, "changes", false).await;
+    let next = api.requests().last().cloned().expect("a fourth request");
+    assert_eq!(next.param("from"), Some(ranges[2].1.as_str()));
+}
