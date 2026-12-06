@@ -13,7 +13,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::clock::{Clock, Timestamp};
-use crate::config::Stream;
+use crate::config::{Method, Stream};
 use crate::extract::{CursorValue, Record};
 use crate::governor::Governor;
 use crate::http::{HttpError, Response, ResponseClass, SourceClient};
@@ -427,8 +427,10 @@ impl<S: SyncStore> SyncWorker<S> {
         // with no pagination. On a full walk across several pages it does not:
         // new records can land on a later page while page one stays unchanged.
         let incremental = stream.is_incremental() && stream.records.cursor().is_some();
-        let mut conditional =
-            resumed.is_none() && (incremental || stream.paginator.is_single_request());
+        // A `post` has no cacheable URL to hang a validator on.
+        let mut conditional = resumed.is_none()
+            && stream.request.method() == Method::Get
+            && (incremental || stream.paginator.is_single_request());
         let mut truncated = false;
         let mut consecutive_quarantines = 0u32;
 
@@ -447,9 +449,17 @@ impl<S: SyncStore> SyncWorker<S> {
 
             let page_request = stream.paginator.request_for(&state);
             let url = client.url_for(stream, &page_request, cursor_param_value.as_deref())?;
+            let body = client.body_for(stream, &page_request, cursor_param_value.as_deref());
 
             let fetched = self
-                .fetch_page(stream, client, &url, conditional, &mut report)
+                .fetch_page(
+                    stream,
+                    client,
+                    &url,
+                    body.as_ref(),
+                    conditional,
+                    &mut report,
+                )
                 .await?;
             conditional = false;
 
@@ -519,7 +529,10 @@ impl<S: SyncStore> SyncWorker<S> {
                 return Ok(report);
             }
 
-            if source.conditional_requests && !response.validator.is_empty() {
+            if source.conditional_requests
+                && stream.request.method() == Method::Get
+                && !response.validator.is_empty()
+            {
                 self.store
                     .save_validator(url.as_str(), response.validator.clone(), self.clock.now())
                     .await?;
@@ -657,6 +670,7 @@ impl<S: SyncStore> SyncWorker<S> {
         stream: &Arc<Stream>,
         client: &Arc<SourceClient>,
         url: &url::Url,
+        body: Option<&serde_json::Value>,
         conditional: bool,
         report: &mut RunReport,
     ) -> Result<Fetched, SyncError> {
@@ -681,6 +695,7 @@ impl<S: SyncStore> SyncWorker<S> {
             let response = client
                 .fetch(
                     url,
+                    body,
                     &stream.request.headers,
                     validator.as_ref(),
                     self.clock.now(),
@@ -791,6 +806,7 @@ impl<S: SyncStore> SyncWorker<S> {
         while report.pages < max_pages {
             let page_request = stream.paginator.request_for(&state);
             let url = client.url_for(stream, &page_request, cursor.as_deref())?;
+            let body = client.body_for(stream, &page_request, cursor.as_deref());
             report.urls.push(url.to_string());
 
             self.governor
@@ -798,7 +814,13 @@ impl<S: SyncStore> SyncWorker<S> {
                 .await
                 .map_err(|e| SyncError::UnknownSource(e.to_string()))?;
             let response = client
-                .fetch(&url, &stream.request.headers, None, self.clock.now())
+                .fetch(
+                    &url,
+                    body.as_ref(),
+                    &stream.request.headers,
+                    None,
+                    self.clock.now(),
+                )
                 .await?;
             self.governor.observe(&stream.source, &response.limits);
             report.pages += 1;

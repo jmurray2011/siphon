@@ -238,6 +238,9 @@ pub enum Direction {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawRequest {
+    /// The HTTP method.
+    #[serde(default)]
+    pub method: Method,
     /// Path appended to the source's `base_url`, with `{{ vars }}` allowed.
     pub path: String,
     /// Query parameters.
@@ -246,6 +249,23 @@ pub struct RawRequest {
     /// Headers for this stream only.
     #[serde(default)]
     pub headers: BTreeMap<String, Scalar>,
+    /// A JSON body, for `post` only. String values may carry `{{ vars }}`.
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+}
+
+/// How a stream's requests are sent.
+///
+/// `post` is for APIs whose read queries take a JSON body; it reads, it never
+/// writes (NG2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// A GET with everything in the query string.
+    #[default]
+    Get,
+    /// A POST with a JSON body, which also carries the paging parameters.
+    Post,
 }
 
 /// The `write` block.

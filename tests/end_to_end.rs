@@ -908,8 +908,10 @@ async fn a_post_stream_sends_its_body_with_the_mark_and_the_page_token_inside() 
 
 #[tokio::test]
 async fn test_sends_a_post_body_too() {
-    let api = MockApi::spawn(|_| Reply::json(r#"{"calls":[{"id":"1","started":"2021-01-01T00:00:00Z"}]}"#))
-        .await;
+    let api = MockApi::spawn(|_| {
+        Reply::json(r#"{"calls":[{"id":"1","started":"2021-01-01T00:00:00Z"}]}"#)
+    })
+    .await;
     let fixture = fixture(&api.base_url(), POST_STREAM);
     let app = App::build(&fixture.config_path, Storage::Ephemeral)
         .await

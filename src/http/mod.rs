@@ -16,7 +16,7 @@ use url::Url;
 use crate::budget::{self, HeaderSource, LimitHeaders};
 use crate::config::raw::ApiKeyLocation;
 use crate::config::secret::{Secret, SecretError};
-use crate::config::{Auth, Source, Stream};
+use crate::config::{Auth, Method, Source, Stream};
 use crate::pagination::PageRequest;
 use crate::store::Validator;
 
@@ -445,15 +445,63 @@ impl SourceClient {
                 };
                 query.append_pair(name, &resolved);
             }
-            for (name, value) in &page.params {
-                query.append_pair(name, value);
-            }
-            if let (Some(param), Some(value)) = (cursor_param, cursor) {
-                query.append_pair(param, value);
+            // A `post` carries paging and the mark in its body instead.
+            if stream.request.method() == Method::Get {
+                for (name, value) in &page.params {
+                    query.append_pair(name, value);
+                }
+                if let (Some(param), Some(value)) = (cursor_param, cursor) {
+                    query.append_pair(param, value);
+                }
             }
         }
         self.apply_query_auth(&mut url);
         Ok(url)
+    }
+
+    /// The JSON body for one page of a `post` stream; `None` for a `get`.
+    ///
+    /// `{{ cursor }}` is spliced into the configured body, then the paginator's
+    /// parameters and a `cursor.param` mark are set as top-level keys, so the
+    /// page token travels where a body-paged API looks for it.
+    #[must_use]
+    pub fn body_for(
+        &self,
+        stream: &Stream,
+        page: &PageRequest,
+        cursor: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let configured = stream.request.body()?;
+        let mut body = match cursor {
+            Some(value) if stream.request.interpolates_cursor() => {
+                let vars: BTreeMap<String, String> =
+                    [(crate::config::template::CURSOR.to_owned(), value.to_owned())].into();
+                crate::config::map_strings(configured, &|s| {
+                    crate::config::template::render(s, &vars)
+                })
+                .unwrap_or_else(|_| configured.clone())
+            }
+            _ => configured.clone(),
+        };
+        if let Some(fields) = body.as_object_mut() {
+            if page.absolute_url.is_none() {
+                for (name, value) in &page.params {
+                    fields.insert(name.clone(), serde_json::Value::String(value.clone()));
+                }
+            }
+            let param = stream
+                .records
+                .cursor()
+                .and_then(super::extract::CursorSpec::param)
+                .filter(|_| !stream.request.interpolates_cursor());
+            if let (Some(param), Some(value)) = (param, cursor) {
+                fields.insert(
+                    param.to_owned(),
+                    serde_json::Value::String(value.to_owned()),
+                );
+            }
+        }
+        Some(body)
     }
 
     fn apply_query_auth(&self, url: &mut Url) {
@@ -478,19 +526,22 @@ impl SourceClient {
     pub async fn fetch(
         &self,
         url: &Url,
+        body: Option<&serde_json::Value>,
         stream_headers: &BTreeMap<String, String>,
         validator: Option<&Validator>,
         now: crate::clock::Timestamp,
     ) -> Result<Response, HttpError> {
         let Some(oauth) = &self.oauth else {
-            return self.send(url, stream_headers, validator, now, None).await;
+            return self
+                .send(url, body, stream_headers, validator, now, None)
+                .await;
         };
         let token = match oauth.token(&self.client, false).await {
             Ok(token) => token,
             Err(failed) => return Ok(failed),
         };
         let response = self
-            .send(url, stream_headers, validator, now, Some(&token))
+            .send(url, body, stream_headers, validator, now, Some(&token))
             .await?;
         if response.status != Some(StatusCode::UNAUTHORIZED.as_u16()) {
             return Ok(response);
@@ -501,19 +552,27 @@ impl SourceClient {
             Ok(token) => token,
             Err(failed) => return Ok(failed),
         };
-        self.send(url, stream_headers, validator, now, Some(&token))
+        self.send(url, body, stream_headers, validator, now, Some(&token))
             .await
     }
 
     async fn send(
         &self,
         url: &Url,
+        body: Option<&serde_json::Value>,
         stream_headers: &BTreeMap<String, String>,
         validator: Option<&Validator>,
         now: crate::clock::Timestamp,
         token: Option<&Secret>,
     ) -> Result<Response, HttpError> {
-        let mut request = self.client.get(url.clone());
+        let mut request = match body {
+            Some(body) => self
+                .client
+                .post(url.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string()),
+            None => self.client.get(url.clone()),
+        };
         if let Some(token) = token {
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| {

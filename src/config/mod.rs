@@ -26,6 +26,7 @@ use crate::governor::Priority;
 use crate::pagination::{PaginationConfigError, Paginator};
 
 use duration::format_duration;
+pub use raw::Method;
 use raw::{ApiKeyLocation, Direction, RawAuth, RawConfig, RawRetry, WriteMode};
 use secret::SecretRef;
 
@@ -242,7 +243,12 @@ pub struct RequestSpec {
     pub params: BTreeMap<String, String>,
     /// Headers for this stream only.
     pub headers: BTreeMap<String, String>,
-    /// Whether any parameter interpolates the cursor.
+    /// How the request is sent.
+    method: Method,
+    /// The JSON body of a `post`, with `{{ vars }}` resolved and `{{ cursor }}`
+    /// left for the request.
+    body: Option<serde_json::Value>,
+    /// Whether any parameter or body value interpolates the cursor.
     interpolates_cursor: bool,
 }
 
@@ -255,6 +261,52 @@ impl RequestSpec {
     #[must_use]
     pub const fn interpolates_cursor(&self) -> bool {
         self.interpolates_cursor
+    }
+
+    /// How the request is sent.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+
+    /// The body a `post` sends before paging is added; `None` for a `get`.
+    #[must_use]
+    pub const fn body(&self) -> Option<&serde_json::Value> {
+        self.body.as_ref()
+    }
+}
+
+/// Applies `f` to every string in a JSON value, keys excluded.
+pub(crate) fn map_strings<E>(
+    value: &serde_json::Value,
+    f: &impl Fn(&str) -> Result<String, E>,
+) -> Result<serde_json::Value, E> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::String(s) => Value::String(f(s)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| map_strings(item, f))
+                .collect::<Result<_, E>>()?,
+        ),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), map_strings(v, f)?)))
+                .collect::<Result<_, E>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+fn any_string(value: &serde_json::Value, pred: &impl Fn(&str) -> bool) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => pred(s),
+        Value::Array(items) => items.iter().any(|item| any_string(item, pred)),
+        Value::Object(fields) => fields.values().any(|v| any_string(v, pred)),
+        _ => false,
     }
 }
 
@@ -380,6 +432,14 @@ pub enum ConfigError {
     #[error("stream `{stream}`: {message}")]
     Cursor {
         /// The stream in question.
+        stream: String,
+        /// What is wrong with it.
+        message: String,
+    },
+    /// The `request` block is incoherent.
+    #[error("stream `{stream}`: {message}")]
+    Request {
+        /// The stream that declared it.
         stream: String,
         /// What is wrong with it.
         message: String,
@@ -847,12 +907,36 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
         .iter()
         .map(|(k, v)| Ok((k.clone(), render(v.as_str(), true)?)))
         .collect::<Result<_, ConfigError>>()?;
-    let interpolates_cursor = params.values().any(|v| v.contains("{{ cursor }}"));
+    let body = match (raw.request.method, &raw.request.body) {
+        (Method::Get, Some(_)) => {
+            return Err(ConfigError::Request {
+                stream: raw.name.clone(),
+                message: "`body` is sent only with `method: post`".to_owned(),
+            })
+        }
+        (Method::Get, None) => None,
+        (Method::Post, None) => Some(serde_json::Value::Object(serde_json::Map::new())),
+        (Method::Post, Some(body)) => {
+            if !body.is_object() {
+                return Err(ConfigError::Request {
+                    stream: raw.name.clone(),
+                    message: "`body` must be a mapping: paging parameters are added to it"
+                        .to_owned(),
+                });
+            }
+            Some(map_strings(body, &|s| render(s, true))?)
+        }
+    };
+    let has_cursor = |s: &str| s.contains("{{ cursor }}");
+    let interpolates_cursor = params.values().any(|v| has_cursor(v))
+        || body.as_ref().is_some_and(|b| any_string(b, &has_cursor));
 
     let request = RequestSpec {
         path: render(&raw.request.path, false)?,
         params,
         headers: raw::scalars(&raw.request.headers),
+        method: raw.request.method,
+        body,
         interpolates_cursor,
     };
 
@@ -868,7 +952,7 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
         let Some(cursor) = records.cursor() else {
             return Err(ConfigError::Cursor {
                 stream: raw.name.clone(),
-                message: "`{{ cursor }}` is used in `request.params` but no `records.cursor` \
+                message: "`{{ cursor }}` is used in the request but no `records.cursor` \
                           block declares where the mark comes from"
                     .to_owned(),
             });
@@ -1035,7 +1119,10 @@ streams:
             "      path: /repos/{{ owner }}/{{ repo }}/issues\n",
             "      method: post\n      path: /repos/{{ owner }}/{{ repo }}/issues\n      body: {repo: \"{{ repo }}\", since: \"{{ cursor }}\"}\n",
         );
-        let text = text.replace("        param: since\n", "        initial: \"2020-01-01T00:00:00Z\"\n");
+        let text = text.replace(
+            "        param: since\n",
+            "        initial: \"2020-01-01T00:00:00Z\"\n",
+        );
         let config = parse(&text);
         let stream = config.stream("issues").expect("stream exists");
         assert_eq!(

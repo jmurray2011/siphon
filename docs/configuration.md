@@ -88,6 +88,32 @@ streams:
       mode: upsert
 ```
 
+## Read queries sent as POST
+
+Some APIs take their read query as a JSON body - a search endpoint with a
+filter object, say. `method: post` sends one:
+
+```yaml
+    request:
+      method: post              # get (default) | post
+      path: /v2/calls/search
+      body:                     # a mapping; strings may carry {{ vars }} and {{ cursor }}
+        filter:
+          fromDateTime: "{{ cursor }}"
+        fields: [id, started]
+    pagination:
+      strategy: cursor
+      cursor_param: cursor      # set as a top-level body key, not a query parameter
+      cursor_path: $.records.cursor
+```
+
+A `post` carries its paging in the body: the paginator's parameters, and a
+`cursor.param` mark, are set as top-level keys of the configured body, as
+strings. `request.params` still go in the query string. `body` without
+`method: post` is refused. A `post` is never sent conditionally, because there
+is no URL that identifies its answer. It is still a read: siphon never writes
+to the source (NG2).
+
 ## Incremental marks on APIs with a query language
 
 Some APIs do not take a `since` parameter; the mark is one clause of an
