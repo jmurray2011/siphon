@@ -947,7 +947,8 @@ const WINDOW_STREAM: &str = r#"  - name: changes
 "#;
 
 fn instant(raw: &str) -> jiff::Timestamp {
-    raw.parse().unwrap_or_else(|e| panic!("{raw} is not a timestamp: {e}"))
+    raw.parse()
+        .unwrap_or_else(|e| panic!("{raw} is not a timestamp: {e}"))
 }
 
 #[tokio::test]
@@ -990,15 +991,24 @@ async fn a_windowed_stream_walks_capped_windows_back_to_back_until_it_reaches_no
     assert_eq!(
         ranges[..2],
         [
-            ("2020-01-01T00:00:00.000Z".to_owned(), "2022-09-27T00:00:00.000Z".to_owned()),
-            ("2022-09-27T00:00:00.000Z".to_owned(), "2025-06-23T00:00:00.000Z".to_owned()),
+            (
+                "2020-01-01T00:00:00.000Z".to_owned(),
+                "2022-09-27T00:00:00.000Z".to_owned()
+            ),
+            (
+                "2022-09-27T00:00:00.000Z".to_owned(),
+                "2025-06-23T00:00:00.000Z".to_owned()
+            ),
         ],
         "each capped window starts where the last one ended"
     );
     assert_eq!(ranges.len(), 3, "{ranges:?}");
     assert_eq!(ranges[2].0, "2025-06-23T00:00:00.000Z");
     let last_end = instant(&ranges[2].1);
-    assert!(last_end >= before.round(jiff::Unit::Millisecond).unwrap() - jiff::SignedDuration::from_secs(1));
+    assert!(
+        last_end
+            >= before.round(jiff::Unit::Millisecond).unwrap() - jiff::SignedDuration::from_secs(1)
+    );
     assert!(last_end <= jiff::Timestamp::now());
 
     // The mark is the end of the last window walked, not the newest record.

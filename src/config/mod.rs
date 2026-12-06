@@ -250,6 +250,8 @@ pub struct RequestSpec {
     body: Option<serde_json::Value>,
     /// Whether any parameter or body value interpolates the cursor.
     interpolates_cursor: bool,
+    /// Whether anything is left to substitute per request.
+    templated: bool,
 }
 
 impl RequestSpec {
@@ -261,6 +263,13 @@ impl RequestSpec {
     #[must_use]
     pub const fn interpolates_cursor(&self) -> bool {
         self.interpolates_cursor
+    }
+
+    /// True when a parameter or body value carries a placeholder that is
+    /// resolved per request (`{{ cursor }}`, `{{ window_end }}`).
+    #[must_use]
+    pub const fn is_templated(&self) -> bool {
+        self.templated
     }
 
     /// How the request is sent.
@@ -894,7 +903,11 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
 
     let vars = raw::scalars(&raw.vars);
     let render = |text: &str, defer: bool| {
-        let deferred: &[&str] = if defer { &[template::CURSOR] } else { &[] };
+        let deferred: &[&str] = if defer {
+            &[template::CURSOR, template::WINDOW_END]
+        } else {
+            &[]
+        };
         template::render_deferring(text, &vars, deferred).map_err(|source| ConfigError::Template {
             stream: raw.name.clone(),
             source,
@@ -927,9 +940,12 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
             Some(map_strings(body, &|s| render(s, true))?)
         }
     };
-    let has_cursor = |s: &str| s.contains("{{ cursor }}");
-    let interpolates_cursor = params.values().any(|v| has_cursor(v))
-        || body.as_ref().is_some_and(|b| any_string(b, &has_cursor));
+    let uses = |needle: &str| {
+        let found = |s: &str| s.contains(needle);
+        params.values().any(|v| found(v)) || body.as_ref().is_some_and(|b| any_string(b, &found))
+    };
+    let interpolates_cursor = uses("{{ cursor }}");
+    let uses_window_end = uses("{{ window_end }}");
 
     let request = RequestSpec {
         path: render(&raw.request.path, false)?,
@@ -938,6 +954,7 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
         method: raw.request.method,
         body,
         interpolates_cursor,
+        templated: interpolates_cursor || uses_window_end,
     };
 
     let records = RecordSpec::from_config(&raw.records).map_err(|source| ConfigError::Records {
@@ -973,6 +990,27 @@ fn build_stream(raw: &raw::RawStream) -> Result<Stream, ConfigError> {
                     .to_owned(),
             });
         }
+    }
+
+    let windowed = records
+        .cursor()
+        .and_then(crate::extract::CursorSpec::window)
+        .is_some();
+    if uses_window_end && !windowed {
+        return Err(ConfigError::Cursor {
+            stream: raw.name.clone(),
+            message: "`{{ window_end }}` needs `records.cursor.window`: without one there is no \
+                      window to end"
+                .to_owned(),
+        });
+    }
+    if windowed && !uses_window_end {
+        return Err(ConfigError::Cursor {
+            stream: raw.name.clone(),
+            message: "`records.cursor.window` needs `{{ window_end }}` in the request: the \
+                      window has to reach the upstream to bound anything"
+                .to_owned(),
+        });
     }
 
     Ok(Stream {

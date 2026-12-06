@@ -29,6 +29,9 @@ pub enum TemplateError {
 /// load, because its value is whatever the last run finished on.
 pub const CURSOR: &str = "cursor";
 
+/// The built-in placeholder that carries the far end of a windowed walk.
+pub const WINDOW_END: &str = "window_end";
+
 /// Substitutes `{{ name }}` placeholders from `vars`.
 ///
 /// # Errors

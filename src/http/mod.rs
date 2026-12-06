@@ -361,6 +361,7 @@ impl SourceClient {
         stream: &Stream,
         page: &PageRequest,
         cursor: Option<&str>,
+        extra: &BTreeMap<String, String>,
     ) -> Result<Url, HttpError> {
         // A `Link` header or a body-supplied next URL is already complete: it
         // carries the upstream's own pagination parameters, and re-adding ours
@@ -400,11 +401,7 @@ impl SourceClient {
         }
 
         {
-            let interpolate: BTreeMap<String, String> = cursor
-                .map(|value| {
-                    [(crate::config::template::CURSOR.to_owned(), value.to_owned())].into()
-                })
-                .unwrap_or_default();
+            let interpolate = request_vars(cursor, extra);
 
             // The mark goes in one place or the other, never both; the config
             // layer refuses a stream that declares both spellings.
@@ -437,7 +434,7 @@ impl SourceClient {
                 }
                 // A parameter carrying `{{ cursor }}` gets the mark spliced in.
                 // Everything else was fully resolved at config load.
-                let resolved = if stream.request.interpolates_cursor() && !interpolate.is_empty() {
+                let resolved = if stream.request.is_templated() && !interpolate.is_empty() {
                     crate::config::template::render(value, &interpolate)
                         .unwrap_or_else(|_| value.clone())
                 } else {
@@ -470,18 +467,15 @@ impl SourceClient {
         stream: &Stream,
         page: &PageRequest,
         cursor: Option<&str>,
+        extra: &BTreeMap<String, String>,
     ) -> Option<serde_json::Value> {
         let configured = stream.request.body()?;
-        let mut body = match cursor {
-            Some(value) if stream.request.interpolates_cursor() => {
-                let vars: BTreeMap<String, String> =
-                    [(crate::config::template::CURSOR.to_owned(), value.to_owned())].into();
-                crate::config::map_strings(configured, &|s| {
-                    crate::config::template::render(s, &vars)
-                })
+        let vars = request_vars(cursor, extra);
+        let mut body = if stream.request.is_templated() && !vars.is_empty() {
+            crate::config::map_strings(configured, &|s| crate::config::template::render(s, &vars))
                 .unwrap_or_else(|_| configured.clone())
-            }
-            _ => configured.clone(),
+        } else {
+            configured.clone()
         };
         if let Some(fields) = body.as_object_mut() {
             if page.absolute_url.is_none() {
@@ -614,6 +608,19 @@ impl SourceClient {
             Err(error) => Ok(transport_failure(&error)),
         }
     }
+}
+
+/// The per-request placeholder values: the mark, plus whatever else the walk
+/// resolved (`{{ window_end }}`).
+fn request_vars(
+    cursor: Option<&str>,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut vars = extra.clone();
+    if let Some(value) = cursor {
+        vars.insert(crate::config::template::CURSOR.to_owned(), value.to_owned());
+    }
+    vars
 }
 
 fn insert_header(
@@ -854,7 +861,9 @@ streams:
             params: vec![("limit".to_owned(), "100".to_owned())],
             absolute_url: None,
         };
-        let url = client.url_for(&stream, &page, None).expect("url builds");
+        let url = client
+            .url_for(&stream, &page, None, &BTreeMap::new())
+            .expect("url builds");
         assert_eq!(url.path(), "/v2/items");
     }
 
@@ -868,7 +877,9 @@ streams:
             ],
             absolute_url: None,
         };
-        let url = client.url_for(&stream, &page, None).expect("url builds");
+        let url = client
+            .url_for(&stream, &page, None, &BTreeMap::new())
+            .expect("url builds");
         let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query.get("state").map(String::as_str), Some("all"));
         assert_eq!(query.get("limit").map(String::as_str), Some("100"));
@@ -896,7 +907,12 @@ streams:
             absolute_url: None,
         };
         let url = client
-            .url_for(&stream, &page, Some("2026-01-01T00:00:00Z"))
+            .url_for(
+                &stream,
+                &page,
+                Some("2026-01-01T00:00:00Z"),
+                &BTreeMap::new(),
+            )
             .expect("url builds");
 
         let values = |wanted: &str| -> Vec<String> {
@@ -935,7 +951,7 @@ streams:
             absolute_url: None,
         };
         let url = client
-            .url_for(&stream, &first_page, None)
+            .url_for(&stream, &first_page, None, &BTreeMap::new())
             .expect("url builds");
 
         assert!(
@@ -967,7 +983,12 @@ streams:
             absolute_url: None,
         };
         let url = client
-            .url_for(&stream, &page, Some("2024-01-01T00:00:00Z"))
+            .url_for(
+                &stream,
+                &page,
+                Some("2024-01-01T00:00:00Z"),
+                &BTreeMap::new(),
+            )
             .expect("url builds");
         let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(
@@ -984,7 +1005,12 @@ streams:
             absolute_url: Some("https://api.example.com/v2/items?page=2&cursor=xyz".to_owned()),
         };
         let url = client
-            .url_for(&stream, &page, Some("2024-01-01T00:00:00Z"))
+            .url_for(
+                &stream,
+                &page,
+                Some("2024-01-01T00:00:00Z"),
+                &BTreeMap::new(),
+            )
             .expect("url builds");
         let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query.get("page").map(String::as_str), Some("2"));
@@ -1001,7 +1027,9 @@ streams:
             params: Vec::new(),
             absolute_url: None,
         };
-        let url = client.url_for(&stream, &page, None).expect("url builds");
+        let url = client
+            .url_for(&stream, &page, None, &BTreeMap::new())
+            .expect("url builds");
         let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query.get("key").map(String::as_str), Some("secret-value"));
 
@@ -1011,7 +1039,7 @@ streams:
             absolute_url: Some("https://api.example.com/v2/items?page=2".to_owned()),
         };
         let url = client
-            .url_for(&stream, &absolute, None)
+            .url_for(&stream, &absolute, None, &BTreeMap::new())
             .expect("url builds");
         let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query.get("key").map(String::as_str), Some("secret-value"));
@@ -1033,7 +1061,7 @@ streams:
                 absolute_url: Some(foreign.to_owned()),
             };
             let err = client
-                .url_for(&stream, &page, None)
+                .url_for(&stream, &page, None, &BTreeMap::new())
                 .expect_err("cross-origin URL must be refused");
             assert!(matches!(err, HttpError::ForeignOrigin { .. }), "{foreign}");
         }
@@ -1048,7 +1076,9 @@ streams:
             params: Vec::new(),
             absolute_url: Some("/services/data/v62.0/query/01gXX-2000".to_owned()),
         };
-        let url = client.url_for(&stream, &page, None).expect("url builds");
+        let url = client
+            .url_for(&stream, &page, None, &BTreeMap::new())
+            .expect("url builds");
         assert_eq!(url.origin(), client.source().base_url.origin());
         assert_eq!(url.path(), "/services/data/v62.0/query/01gXX-2000");
 
@@ -1058,7 +1088,7 @@ streams:
             absolute_url: Some("//elsewhere.example.net/v2/items".to_owned()),
         };
         let err = client
-            .url_for(&stream, &page, None)
+            .url_for(&stream, &page, None, &BTreeMap::new())
             .expect_err("cross-origin URL must be refused");
         assert!(matches!(err, HttpError::ForeignOrigin { .. }));
     }

@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::clock::{Clock, Timestamp};
 use crate::config::{Method, Stream};
-use crate::extract::{CursorValue, Record};
+use crate::extract::{CursorSpec, CursorValue, Record, WindowEnd};
 use crate::governor::Governor;
 use crate::http::{HttpError, Response, ResponseClass, SourceClient};
 use crate::pagination::{Advance, PageOutcome, PageState, StopReason};
@@ -94,9 +94,25 @@ pub struct RunReport {
     pub error: Option<String>,
     /// When the stream was confirmed current, if it was.
     pub success_at: Option<Timestamp>,
+    /// True when a windowed walk ended its window short of now.
+    pub window_behind: bool,
 }
 
 impl RunReport {
+    /// This walk's totals with `next`'s added, and `next`'s outcome.
+    fn followed_by(self, next: Self) -> Self {
+        Self {
+            pages: self.pages + next.pages,
+            records: self.records + next.records,
+            records_new: self.records_new + next.records_new,
+            records_changed: self.records_changed + next.records_changed,
+            not_modified: self.not_modified + next.not_modified,
+            requests: self.requests + next.requests,
+            quarantined: self.quarantined + next.quarantined,
+            ..next
+        }
+    }
+
     fn new() -> Self {
         Self {
             status: RunStatus::Failed,
@@ -110,6 +126,7 @@ impl RunReport {
             stop_reason: None,
             error: None,
             success_at: None,
+            window_behind: false,
         }
     }
 }
@@ -348,16 +365,31 @@ impl<S: SyncStore> SyncWorker<S> {
             .begin_run(&stream.name, started_at, options.deficit)
             .await?;
 
-        let report = self.walk(stream, &client, options).await;
-        let report = match report {
-            Ok(report) => report,
-            Err(SyncError::Store(e)) => return Err(SyncError::Store(e)),
-            Err(other) => {
-                let mut report = RunReport::new();
-                report.error = Some(other.to_string());
-                report
+        // A windowed stream that is behind walks window after window in one
+        // run until a window reaches now; anything else walks once.
+        let mut report: Option<RunReport> = None;
+        let mut options = options;
+        loop {
+            let walked = match self.walk(stream, &client, options).await {
+                Ok(walked) => walked,
+                Err(SyncError::Store(e)) => return Err(SyncError::Store(e)),
+                Err(other) => {
+                    let mut walked = RunReport::new();
+                    walked.error = Some(other.to_string());
+                    walked
+                }
+            };
+            let more = walked.window_behind && walked.status == RunStatus::Ok;
+            report = Some(match report {
+                Some(so_far) => so_far.followed_by(walked),
+                None => walked,
+            });
+            if !more {
+                break;
             }
-        };
+            options.full = false;
+        }
+        let report = report.unwrap_or_else(RunReport::new);
 
         self.store
             .finish_run(RunRecord {
@@ -402,6 +434,15 @@ impl<S: SyncStore> SyncWorker<S> {
         if resumed.is_some() {
             debug!(stream = %stream.name, "resuming mid-pagination");
         }
+        // A windowed walk's window ends at "now", which has moved since an
+        // interrupted walk began: its page offsets no longer describe the same
+        // result set, so the window is walked again from its first page.
+        let windowed = stream
+            .records
+            .cursor()
+            .and_then(CursorSpec::window)
+            .is_some();
+        let resumed = resumed.filter(|_| !windowed);
         let mut state = resumed
             .clone()
             .unwrap_or_else(|| stream.paginator.initial());
@@ -410,11 +451,20 @@ impl<S: SyncStore> SyncWorker<S> {
         // *previous* walk finished on, and it is what makes this walk cheap. It
         // is rendered in whatever shape the upstream accepts, which is often
         // narrower than the shape it emits.
-        let cursor_param_value = if options.full || !stream.is_incremental() {
+        let cursor_param_value = if windowed {
+            let stored = checkpoint.cursor_val.as_deref().filter(|_| !options.full);
+            outgoing_cursor(stream, stored)
+        } else if options.full || !stream.is_incremental() {
             None
         } else {
             outgoing_cursor(stream, checkpoint.cursor_val.as_deref())
         };
+        let window = window_for(
+            stream,
+            checkpoint.cursor_val.as_deref().filter(|_| !options.full),
+            self.clock.now(),
+        );
+        let extra = window_vars(window.as_ref());
         let mut high_water = stream
             .records
             .cursor()
@@ -429,6 +479,7 @@ impl<S: SyncStore> SyncWorker<S> {
         let incremental = stream.is_incremental() && stream.records.cursor().is_some();
         // A `post` has no cacheable URL to hang a validator on.
         let mut conditional = resumed.is_none()
+            && !windowed
             && stream.request.method() == Method::Get
             && (incremental || stream.paginator.is_single_request());
         let mut truncated = false;
@@ -448,8 +499,10 @@ impl<S: SyncStore> SyncWorker<S> {
             }
 
             let page_request = stream.paginator.request_for(&state);
-            let url = client.url_for(stream, &page_request, cursor_param_value.as_deref())?;
-            let body = client.body_for(stream, &page_request, cursor_param_value.as_deref());
+            let url =
+                client.url_for(stream, &page_request, cursor_param_value.as_deref(), &extra)?;
+            let body =
+                client.body_for(stream, &page_request, cursor_param_value.as_deref(), &extra);
 
             let fetched = self
                 .fetch_page(
@@ -606,8 +659,13 @@ impl<S: SyncStore> SyncWorker<S> {
             let at = self.clock.now();
             let progress = match &advance {
                 Advance::Next(next) => Progress::Resume(next.to_key()?),
+                // A walked window is covered up to its end, whatever the
+                // newest record in it says.
                 Advance::Done(_) => Progress::Complete {
-                    cursor_val: high_water.as_ref().map(|c| c.as_str().to_owned()),
+                    cursor_val: match &window {
+                        Some(window) => Some(window.mark.clone()),
+                        None => high_water.as_ref().map(|c| c.as_str().to_owned()),
+                    },
                     success_at: at,
                 },
             };
@@ -634,6 +692,7 @@ impl<S: SyncStore> SyncWorker<S> {
                     report.success_at = Some(at);
                     report.stop_reason = Some(reason.as_str().to_owned());
                     truncated |= reason.is_truncation();
+                    report.window_behind = window.as_ref().is_some_and(|w| w.capped);
                     break;
                 }
             }
@@ -645,13 +704,13 @@ impl<S: SyncStore> SyncWorker<S> {
         // fund the one stream guaranteed to waste the budget.
         if report.success_at.is_none() {
             let at = self.clock.now();
-            self.store
-                .finish_walk(
-                    &stream.name,
-                    high_water.as_ref().map(|c| c.as_str().to_owned()),
-                    Some(at),
-                )
-                .await?;
+            // A window left part-walked keeps its old mark and is walked again.
+            let mark = if windowed {
+                None
+            } else {
+                high_water.as_ref().map(|c| c.as_str().to_owned())
+            };
+            self.store.finish_walk(&stream.name, mark, Some(at)).await?;
             report.success_at = Some(at);
         }
 
@@ -802,11 +861,12 @@ impl<S: SyncStore> SyncWorker<S> {
         // placeholder verbatim, which is exactly the mistake `siphon test`
         // exists to catch before it reaches the database.
         let cursor = outgoing_cursor(stream, None);
+        let extra = window_vars(window_for(stream, None, self.clock.now()).as_ref());
 
         while report.pages < max_pages {
             let page_request = stream.paginator.request_for(&state);
-            let url = client.url_for(stream, &page_request, cursor.as_deref())?;
-            let body = client.body_for(stream, &page_request, cursor.as_deref());
+            let url = client.url_for(stream, &page_request, cursor.as_deref(), &extra)?;
+            let body = client.body_for(stream, &page_request, cursor.as_deref(), &extra);
             report.urls.push(url.to_string());
 
             self.governor
@@ -891,6 +951,26 @@ fn outgoing_cursor(stream: &Stream, stored: Option<&str>) -> Option<String> {
                 .map_or_else(|| raw.to_owned(), |value| value.render(spec))
         })
         .or_else(|| spec.initial().map(str::to_owned))
+}
+
+/// The window a walk covers: from the stored mark (or `initial`) to the
+/// window's end. `None` for a stream that is not windowed.
+fn window_for(stream: &Stream, stored: Option<&str>, now: Timestamp) -> Option<WindowEnd> {
+    let spec = stream.records.cursor()?;
+    let start = stored.or_else(|| spec.initial())?;
+    spec.window_end(start, now)
+}
+
+fn window_vars(window: Option<&WindowEnd>) -> BTreeMap<String, String> {
+    window
+        .map(|w| {
+            [(
+                crate::config::template::WINDOW_END.to_owned(),
+                w.rendered.clone(),
+            )]
+            .into()
+        })
+        .unwrap_or_default()
 }
 
 /// A value in `[0, 1)` for full-jitter backoff.

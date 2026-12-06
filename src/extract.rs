@@ -54,6 +54,14 @@ pub struct CursorConfig {
     /// not exist yet.
     #[serde(default)]
     pub initial: Option<String>,
+    /// The widest range one walk may ask for, for APIs that take a bounded
+    /// `from`/`to` pair rather than an open-ended `since`.
+    ///
+    /// The request carries `{{ window_end }}`: the mark plus this span, or now
+    /// if that is sooner. A completed walk stores the window's end as the mark,
+    /// and a run keeps walking windows until one reaches now.
+    #[serde(default)]
+    pub window: Option<crate::config::duration::HumanDuration>,
 }
 
 /// How a cursor value is interpreted.
@@ -114,9 +122,62 @@ pub struct CursorSpec {
     param: Option<String>,
     format: Option<String>,
     initial: Option<String>,
+    window: Option<std::time::Duration>,
+}
+
+/// The far end of one window of a windowed cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEnd {
+    /// The end as it is stored for the next walk to start from.
+    pub mark: String,
+    /// The end as the API wants it written, for `{{ window_end }}`.
+    pub rendered: String,
+    /// True when the window stopped short of now, so another one follows.
+    pub capped: bool,
 }
 
 impl CursorSpec {
+    /// The widest range one walk may ask for, if the cursor is windowed.
+    #[must_use]
+    pub const fn window(&self) -> Option<std::time::Duration> {
+        self.window
+    }
+
+    /// The window that starts at `start` (a stored mark, or `initial`).
+    ///
+    /// `None` when the cursor is not windowed or `start` cannot be read.
+    #[must_use]
+    pub fn window_end(&self, start: &str, now: Timestamp) -> Option<WindowEnd> {
+        let span = i64::try_from(self.window?.as_millis()).ok()?;
+        let from = match CursorValue::parse(start, self.kind)?.ord {
+            CursorOrd::Num(millis) => millis,
+            CursorOrd::Text(_) => return None,
+        };
+        let limit = from.saturating_add(span);
+        let capped = limit < now.as_millis();
+        let end = if capped { limit } else { now.as_millis() };
+        let mark = match self.kind {
+            CursorKind::Rfc3339 => jiff::Timestamp::from_millisecond(end).ok()?.to_string(),
+            CursorKind::UnixSeconds => (end / 1_000).to_string(),
+            CursorKind::UnixMillis => end.to_string(),
+            CursorKind::Integer | CursorKind::String => return None,
+        };
+        let rendered = match &self.format {
+            Some(pattern) => {
+                let at = jiff::Timestamp::from_millisecond(end)
+                    .ok()?
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                jiff::fmt::strtime::format(pattern, &at).ok()?
+            }
+            None => mark.clone(),
+        };
+        Some(WindowEnd {
+            mark,
+            rendered,
+            capped,
+        })
+    }
+
     /// Query parameter the high-water mark is injected into, if any.
     #[must_use]
     pub fn param(&self) -> Option<&str> {
@@ -160,6 +221,18 @@ pub enum RecordSpecError {
     BadFormat {
         /// What was written.
         pattern: String,
+    },
+    /// `cursor.window` was set on a cursor that is not a timestamp.
+    #[error("records `cursor.window` only applies to timestamp cursors, not `{kind}`")]
+    WindowNotApplicable {
+        /// The cursor type it was set on.
+        kind: &'static str,
+    },
+    /// A windowed cursor has no `initial` mark it can read as an instant.
+    #[error("records `cursor.window` needs an `initial` mark that reads as a `{kind}` instant")]
+    WindowInitial {
+        /// The cursor type.
+        kind: &'static str,
     },
     /// `cursor.format` was set on a cursor that is not a timestamp.
     #[error("records `cursor.format` only applies to timestamp cursors, not `{kind}`")]
@@ -225,12 +298,30 @@ impl RecordSpec {
                             });
                         }
                     }
+                    if c.window.is_some() {
+                        if !c.kind.is_timestamp() {
+                            return Err(RecordSpecError::WindowNotApplicable {
+                                kind: c.kind.as_str(),
+                            });
+                        }
+                        let readable = c
+                            .initial
+                            .as_deref()
+                            .and_then(|raw| CursorValue::parse(raw, c.kind))
+                            .is_some();
+                        if !readable {
+                            return Err(RecordSpecError::WindowInitial {
+                                kind: c.kind.as_str(),
+                            });
+                        }
+                    }
                     Ok::<_, RecordSpecError>(CursorSpec {
                         path: parse_path(&c.field, "cursor.field")?,
                         kind: c.kind,
                         param: c.param.clone(),
                         format: c.format.clone(),
                         initial: c.initial.clone(),
+                        window: c.window.map(crate::config::duration::HumanDuration::get),
                     })
                 })
                 .transpose()?,
@@ -519,6 +610,7 @@ mod tests {
                 param: Some("since".to_owned()),
                 format: None,
                 initial: None,
+                window: None,
             }),
         })
         .unwrap()
@@ -534,6 +626,7 @@ mod tests {
                 param: None,
                 format: format.map(str::to_owned),
                 initial: None,
+                window: None,
             }),
         })
         .unwrap()
@@ -776,6 +869,7 @@ mod tests {
                 param: None,
                 format: Some("%Y-%m-%d".to_owned()),
                 initial: None,
+                window: None,
             }),
         })
         .unwrap_err();
@@ -798,6 +892,7 @@ mod tests {
                 param: None,
                 format: Some("%J".to_owned()),
                 initial: None,
+                window: None,
             }),
         })
         .unwrap_err();

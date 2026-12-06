@@ -151,6 +151,38 @@ rejecting it means the mark never advances and the mirror re-walks its whole
 history forever while reporting success - a much worse failure than a liberal
 parser.
 
+## Bounded windows
+
+Some APIs refuse an open-ended `since`: they want a `from` and a `to`, and cap
+how far apart the two may be. `window` bounds each walk:
+
+```yaml
+    request:
+      params:
+        lastModStartDate: "{{ cursor }}"
+        lastModEndDate: "{{ window_end }}"
+    records:
+      cursor:
+        field: $.cve.lastModified
+        type: rfc3339
+        format: "%Y-%m-%dT%H:%M:%S%.3fZ"
+        initial: "2002-01-01T00:00:00.000Z"
+        window: 120d
+```
+
+`{{ window_end }}` is the mark plus `window`, or now if that is sooner, written
+in `format`. A completed walk stores the window's end as the mark - the window
+is covered up to there whatever its newest record says, which also means a
+record field that will not parse costs nothing. A window that ended short of
+now is followed by the next one in the same run, so a backfill from `initial`
+walks every window back to back rather than one per freshness interval.
+
+`window` needs `{{ window_end }}` in the request and an `initial` that reads as
+an instant, and each one without the other is refused. An interrupted window is
+walked again from its first page rather than resumed: its end was "now", which
+has since moved, so the old page offsets no longer describe the same results.
+A windowed stream is never sent conditionally.
+
 ## One block, many streams
 
 Mirroring twenty projects from one API means twenty streams differing in a single
