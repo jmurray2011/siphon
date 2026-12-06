@@ -1100,8 +1100,10 @@ fn outgoing_cursor(stream: &Stream, stored: Option<&str>) -> Option<String> {
     let spec = stream.records.cursor()?;
     stored
         .map(|raw| {
-            CursorValue::parse(raw, spec.kind())
-                .map_or_else(|| raw.to_owned(), |value| value.render(spec))
+            spec.rewound(raw).unwrap_or_else(|| {
+                CursorValue::parse(raw, spec.kind())
+                    .map_or_else(|| raw.to_owned(), |value| value.render(spec))
+            })
         })
         .or_else(|| spec.initial().map(str::to_owned))
 }

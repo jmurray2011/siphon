@@ -1145,5 +1145,8 @@ async fn a_lookback_rewinds_the_mark_sent_but_not_the_mark_stored() {
     assert_eq!(instant(&sent), instant("2021-05-04T10:00:00Z"), "{sent}");
 
     let checkpoint = app.store.checkpoint("calls").await.expect("checkpoint");
-    assert_eq!(checkpoint.cursor_val.as_deref(), Some("2021-05-05T10:00:00Z"));
+    assert_eq!(
+        checkpoint.cursor_val.as_deref(),
+        Some("2021-05-05T10:00:00Z")
+    );
 }

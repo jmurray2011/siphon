@@ -88,6 +88,25 @@ streams:
       mode: upsert
 ```
 
+## Records that arrive late
+
+Some APIs list a record only once it is ready - a call after it is processed -
+which can be after records stamped later have already been seen. A mark at the
+newest stamp then skips the late one. `lookback` starts each walk that far
+before the stored mark:
+
+```yaml
+    records:
+      cursor:
+        field: $.metaData.started
+        type: rfc3339
+        lookback: 2d
+```
+
+The overlap is re-read every walk; unchanged records are recognised by hash and
+not rewritten. The stored mark is not rewound, only the one sent. `lookback`
+applies to timestamp cursors without a `window`.
+
 ## Read queries sent as POST
 
 Some APIs take their read query as a JSON body - a search endpoint with a

@@ -62,6 +62,13 @@ pub struct CursorConfig {
     /// and a run keeps walking windows until one reaches now.
     #[serde(default)]
     pub window: Option<crate::config::duration::HumanDuration>,
+    /// How far before the stored mark each walk starts.
+    ///
+    /// For APIs that list a record only once it is ready, which can be after
+    /// records stamped later: the overlap re-reads them, and unchanged records
+    /// are not rewritten. The stored mark is not rewound.
+    #[serde(default)]
+    pub lookback: Option<crate::config::duration::HumanDuration>,
 }
 
 /// How a cursor value is interpreted.
@@ -123,6 +130,7 @@ pub struct CursorSpec {
     format: Option<String>,
     initial: Option<String>,
     window: Option<std::time::Duration>,
+    lookback: Option<std::time::Duration>,
 }
 
 /// The far end of one window of a windowed cursor.
@@ -137,6 +145,31 @@ pub struct WindowEnd {
 }
 
 impl CursorSpec {
+    /// How far before the stored mark each walk starts, if at all.
+    #[must_use]
+    pub const fn lookback(&self) -> Option<std::time::Duration> {
+        self.lookback
+    }
+
+    /// The stored mark `raw`, moved back by `lookback` and rendered as the API
+    /// wants it. `None` when there is no lookback or `raw` cannot be read.
+    #[must_use]
+    pub fn rewound(&self, raw: &str) -> Option<String> {
+        let span = i64::try_from(self.lookback?.as_millis()).ok()?;
+        match self.kind {
+            CursorKind::Rfc3339 => {
+                let at = parse_timestamp(raw)?
+                    .checked_sub(jiff::SignedDuration::from_millis(span))
+                    .ok()?;
+                let pattern = self.format.as_deref().unwrap_or("%Y-%m-%dT%H:%M:%S%.f%:z");
+                jiff::fmt::strtime::format(pattern, &at).ok()
+            }
+            CursorKind::UnixSeconds => Some((raw.parse::<i64>().ok()? - span / 1_000).to_string()),
+            CursorKind::UnixMillis => Some((raw.parse::<i64>().ok()? - span).to_string()),
+            CursorKind::Integer | CursorKind::String => None,
+        }
+    }
+
     /// The widest range one walk may ask for, if the cursor is windowed.
     #[must_use]
     pub const fn window(&self) -> Option<std::time::Duration> {
@@ -228,6 +261,11 @@ pub enum RecordSpecError {
         /// The cursor type it was set on.
         kind: &'static str,
     },
+    /// `cursor.lookback` was set where it cannot apply.
+    #[error(
+        "records `cursor.lookback` applies to timestamp cursors without a `window`, not this one"
+    )]
+    LookbackNotApplicable,
     /// A windowed cursor has no `initial` mark it can read as an instant.
     #[error("records `cursor.window` needs an `initial` mark that reads as a `{kind}` instant")]
     WindowInitial {
@@ -315,6 +353,9 @@ impl RecordSpec {
                             });
                         }
                     }
+                    if c.lookback.is_some() && (!c.kind.is_timestamp() || c.window.is_some()) {
+                        return Err(RecordSpecError::LookbackNotApplicable);
+                    }
                     Ok::<_, RecordSpecError>(CursorSpec {
                         path: parse_path(&c.field, "cursor.field")?,
                         kind: c.kind,
@@ -322,6 +363,7 @@ impl RecordSpec {
                         format: c.format.clone(),
                         initial: c.initial.clone(),
                         window: c.window.map(crate::config::duration::HumanDuration::get),
+                        lookback: c.lookback.map(crate::config::duration::HumanDuration::get),
                     })
                 })
                 .transpose()?,
@@ -611,6 +653,7 @@ mod tests {
                 format: None,
                 initial: None,
                 window: None,
+                lookback: None,
             }),
         })
         .unwrap()
@@ -627,6 +670,7 @@ mod tests {
                 format: format.map(str::to_owned),
                 initial: None,
                 window: None,
+                lookback: None,
             }),
         })
         .unwrap()
@@ -870,6 +914,7 @@ mod tests {
                 format: Some("%Y-%m-%d".to_owned()),
                 initial: None,
                 window: None,
+                lookback: None,
             }),
         })
         .unwrap_err();
@@ -893,6 +938,7 @@ mod tests {
                 format: Some("%J".to_owned()),
                 initial: None,
                 window: None,
+                lookback: None,
             }),
         })
         .unwrap_err();
