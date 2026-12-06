@@ -1020,3 +1020,86 @@ async fn a_windowed_stream_walks_capped_windows_back_to_back_until_it_reaches_no
     let next = api.requests().last().cloned().expect("a fourth request");
     assert_eq!(next.param("from"), Some(ranges[2].1.as_str()));
 }
+
+const PARENT_STREAMS: &str = r#"  - name: calls
+    source: api
+    freshness: 1h
+    request:
+      path: /calls
+    pagination:
+      strategy: none
+    records:
+      path: $.calls
+      primary_key: $.meta.id
+  - name: transcripts
+    source: api
+    freshness: 1h
+    parent:
+      stream: calls
+      key: $.meta.id
+    request:
+      method: post
+      path: /transcripts
+      body:
+        filter:
+          ids: ["{{ parent }}"]
+    pagination:
+      strategy: none
+    records:
+      path: $.items
+      primary_key: $.callId
+"#;
+
+#[tokio::test]
+async fn a_child_stream_fetches_once_for_each_new_or_changed_parent_record() {
+    let calls_served = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&calls_served);
+    let api = MockApi::spawn(move |request| match request.path.as_str() {
+        "/calls" => {
+            if served.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::json(r#"{"calls":[{"meta":{"id":"c1"},"v":1},{"meta":{"id":"c2"},"v":1}]}"#)
+            } else {
+                Reply::json(
+                    r#"{"calls":[{"meta":{"id":"c1"},"v":1},{"meta":{"id":"c2"},"v":2},{"meta":{"id":"c3"},"v":1}]}"#,
+                )
+            }
+        }
+        "/transcripts" => {
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let id = body["filter"]["ids"][0].as_str().unwrap_or_default().to_owned();
+            Reply::json(format!(r#"{{"items":[{{"callId":"{id}","text":"hello"}}]}}"#))
+        }
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let fixture = fixture(&api.base_url(), PARENT_STREAMS);
+    let app = app(&fixture).await;
+    let transcript_ids = |api: &MockApi| -> Vec<String> {
+        api.requests()
+            .iter()
+            .filter(|r| r.path == "/transcripts")
+            .map(|r| body_of(r)["filter"]["ids"][0].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    sync(&app, "calls", false).await;
+    let first = sync(&app, "transcripts", false).await;
+    assert_eq!(first.status, RunStatus::Ok, "{first:?}");
+    assert_eq!(first.records_new, 2);
+    assert_eq!(transcript_ids(&api), ["c1", "c2"]);
+
+    let idle = sync(&app, "transcripts", false).await;
+    assert_eq!(idle.status, RunStatus::Ok, "{idle:?}");
+    assert_eq!(idle.requests, 0, "no parent changed, so nothing is fetched");
+    assert!(idle.success_at.is_some());
+
+    sync(&app, "calls", false).await;
+    let after = sync(&app, "transcripts", false).await;
+    assert_eq!(after.status, RunStatus::Ok, "{after:?}");
+    assert_eq!(
+        transcript_ids(&api),
+        ["c1", "c2", "c2", "c3"],
+        "only the changed and the new parent are fetched again"
+    );
+}

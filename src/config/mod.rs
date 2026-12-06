@@ -1210,6 +1210,63 @@ streams:
         assert!(format!("{err}").contains("initial"), "{err}");
     }
 
+    const CHILD: &str = r#"
+  - name: comments
+    source: github
+    freshness: 1h
+    parent:
+      stream: issues
+      key: $.number
+    request:
+      path: /repos/rust-lang/rust/issues/{{ parent }}/comments
+    pagination:
+      strategy: link_header
+    records:
+      path: $
+      primary_key: $.id
+"#;
+
+    fn with_child(child: &str) -> String {
+        MINIMAL.replace("    write:\n      mode: upsert\n      soft_delete: false\n", "") + child
+    }
+
+    #[test]
+    fn a_child_stream_parses() {
+        let config = parse(&with_child(CHILD));
+        let stream = config.stream("comments").expect("stream exists");
+        assert_eq!(stream.parent.as_ref().map(|p| p.stream.as_str()), Some("issues"));
+        assert!(stream.request.is_templated());
+    }
+
+    #[test]
+    fn a_parent_must_be_a_configured_stream() {
+        let err = Config::parse(&with_child(&CHILD.replace("stream: issues", "stream: nope")))
+            .unwrap_err();
+        assert!(format!("{err}").contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_must_reach_the_request() {
+        let text = with_child(&CHILD.replace("{{ parent }}", "1"));
+        let err = Config::parse(&text).unwrap_err();
+        assert!(format!("{err}").contains("{{ parent }}"), "{err}");
+    }
+
+    #[test]
+    fn the_parent_placeholder_needs_a_parent() {
+        let child = CHILD.replace("    parent:\n      stream: issues\n      key: $.number\n", "");
+        let err = Config::parse(&with_child(&child)).unwrap_err();
+        assert!(format!("{err}").contains("parent"), "{err}");
+    }
+
+    #[test]
+    fn a_child_stream_keeps_no_cursor_of_its_own() {
+        let child = CHILD.to_owned()
+            + "      cursor:\n        field: $.updated_at\n        type: rfc3339\n        param: since\n";
+        let err = Config::parse(&with_child(&child)).unwrap_err();
+        assert!(format!("{err}").contains("cursor"), "{err}");
+    }
+
     #[test]
     fn an_unsupported_version_is_refused() {
         let text = MINIMAL.replace("version: 1", "version: 2");
